@@ -1,6 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, the block and message attention residuals as plain matmuls, and the
+weightless RMS norm on one Triton kernel per direction."""
 
 from __future__ import annotations
 
@@ -13,9 +14,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.gated_residual import unweighted_rms_norm, warm_unweighted_rms_norm_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -26,6 +29,21 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+
+# The dtypes the weightless norm's kernel serves; any other input runs upstream's forward.
+_NORM_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_KEY_VALUE_PROJECTIONS = (
+    inkling2_modeling.Inkling2KeyValueProjection,
+    inkling2_loop_modeling.Inkling2LoopKeyValueProjection,
+)
+_UNWEIGHTED_NORMS = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
+# Modules that normalize fp32 stacks of hidden-width states: the block residuals, and Mini's message residuals, whose
+# message gates normalize fp32 hidden-width states as well.
+_STACK_RESIDUALS = (
+    inkling2_modeling.Inkling2BlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
+    inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
+)
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -88,6 +106,38 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _unweighted_rms_norm_forward(upstream):
+    """Upstream's ``x * rsqrt(mean(x^2) + eps)`` in fp32, stored in the input dtype, as one kernel each way; off CUDA, at
+    another dtype or on an empty input, upstream's own forward."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not hidden_states.is_cuda or hidden_states.dtype not in _NORM_KERNEL_DTYPES or not hidden_states.numel():
+            return upstream(self, hidden_states)
+        return unweighted_rms_norm(hidden_states, self.eps)
+
+    return forward
+
+
+def _unweighted_norm_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, int]]:
+    """``(device, dtype, width)`` of each weightless norm call ``model`` makes: a value projection's heads at its
+    weight's dtype, and the residuals' fp32 hidden-width states."""
+    layouts = set()
+    for module in model.modules():
+        if isinstance(module, _KEY_VALUE_PROJECTIONS) and isinstance(module.norm, _UNWEIGHTED_NORMS):
+            weight = module.linear.weight
+            layouts.add((weight.device, weight.dtype, module.head_dim))
+        elif isinstance(module, _STACK_RESIDUALS):
+            layouts.add((module.query.device, torch.float32, module.query.shape[-1]))
+    return layouts
+
+
+def warm_unweighted_rms_norms(model: nn.Module) -> None:
+    """Compile the weightless norm's kernels for every call ``model``'s CUDA modules make. Rank-local, no collective."""
+    for device, dtype, width in sorted(_unweighted_norm_layouts(model), key=str):
+        if device.type == "cuda" and dtype in _NORM_KERNEL_DTYPES:
+            warm_unweighted_rms_norm_kernels(device, dtype, width)
 
 
 def _relative_distance_forward(upstream):
@@ -291,6 +341,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -306,6 +357,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
     )
     verify_upstream_parameters(
+        upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward"
+    )
+    verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
@@ -313,6 +367,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
+    patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward(upstream["unweighted_rms_norm"]))
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -326,7 +381,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the weightless norm's kernel warm-up."""
+    register_kernel_warmup(warm_unweighted_rms_norms)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
