@@ -226,8 +226,11 @@ def inkling2_relative_flex_attention(
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
+    # A one-row batch takes the kernel's outputs as they are: a concatenation of one tensor is a copy of it.
+    if batch == 1:
+        out, lse = outputs[0][:, :, :length], normalizers[0][:, :, :length]
+    else:
+        out, lse = torch.cat(outputs)[:, :, :length], torch.cat(normalizers)[:, :, :length]
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
     sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
     out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
