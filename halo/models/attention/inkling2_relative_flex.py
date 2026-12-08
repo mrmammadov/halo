@@ -1,7 +1,8 @@
 """The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
 logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
-KV-cache decode step runs the eager attention."""
+normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward.
+16-bit CUDA calls run the relative-attention Triton kernel instead, on the same first keys and padding. A KV-cache
+decode step runs the eager attention."""
 
 from __future__ import annotations
 
@@ -14,6 +15,8 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from halo.kernels.relative_attention import relative_attention
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,9 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+
+# Head widths the relative-attention kernel's tiles take.
+_KERNEL_HEAD_DIMS = (64, 128)
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -57,6 +63,7 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+    window: int | None
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -134,6 +141,16 @@ def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, 
     return mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
+def _uses_relative_attention_kernel(query: torch.Tensor, key: torch.Tensor) -> bool:
+    """The Triton kernel serves 16-bit CUDA inputs at a head width its tiles take; anything else runs FlexAttention."""
+    return (
+        query.is_cuda
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and key.dtype == query.dtype
+        and query.shape[-1] in _KERNEL_HEAD_DIMS
+    )
+
+
 def inkling2_relative_flex_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -193,6 +210,18 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if _uses_relative_attention_kernel(query, key):
+        first_key = _first_keys(position_ids, sliding_window, batch, length)
+        valid_key = (
+            torch.ones(batch, length, dtype=torch.int32, device=query.device)
+            if attention_mask is None
+            else attention_mask.bool().to(torch.int32)
+        )
+        with torch.autocast(query.device.type, enabled=False):
+            out = relative_attention(
+                query, key, value, position_bias, sinks, first_key, valid_key, scaling, sliding_window
+            )
+        return out, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -253,6 +282,7 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
             module.head_dim,
             module.rel_extent,
             module.scaling,
+            module.sliding_window,
         )
         for module in model.modules()
         if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX
@@ -289,6 +319,7 @@ def warm_inkling2_relative_flex_kernels(
                 position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
                 sinks=zeros(1, call.heads, seq, 1),
                 position_ids=position_ids,
+                sliding_window=call.window,
             )
             if records_grad:
                 out.sum().backward()

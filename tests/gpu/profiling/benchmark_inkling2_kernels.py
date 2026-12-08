@@ -8,6 +8,7 @@ share of the device's bandwidth or bf16 peak that reaches.
 """
 
 import argparse
+from unittest import mock
 
 import torch
 from triton.testing import do_bench
@@ -124,26 +125,26 @@ def bench_attention(tokens: int, args) -> None:
         keys = min(tokens, WINDOW) if window else (tokens + 1) / 2
         # QK^T and PV forward, 2.5 times that backward: 3.5 x 4 x heads x queries x keys x head_dim.
         need = 3.5 * 4 * HEADS * tokens * keys * HEAD_DIM
+
+        def attend(window=window):
+            return flex.inkling2_relative_flex_attention(
+                None, query, key, value, None, HEAD_DIM**-0.5, sliding_window=window, position_bias=bias, sinks=sinks
+            )[0]
+
+        _line(f"{tokens:>6} {kind} attention, Triton kernel", None, _times(attend, leaves), need_flops=need,
+              peak_tflops=args.peak_tflops)  # fmt: skip
         for tiles, options in TILE_SWEEP.items():
             flex._KERNEL_OPTIONS = options
             try:
-                times = _times(
-                    lambda: flex.inkling2_relative_flex_attention(
-                        None, query, key, value, None, HEAD_DIM**-0.5, sliding_window=window, position_bias=bias,
-                        sinks=sinks,
-                    )[0],
-                    leaves,
-                )  # fmt: skip
+                with mock.patch.object(flex, "_uses_relative_attention_kernel", return_value=False):
+                    times = _times(attend, leaves)
             except Exception as error:  # noqa: BLE001  a tile the device cannot hold is a result, not a stop
-                print(f"{tokens:>6} {kind} attention, tiles {tiles:<10} failed: {type(error).__name__}", flush=True)
+                print(
+                    f"{tokens:>6} {kind} attention, flex tiles {tiles:<10} failed: {type(error).__name__}", flush=True
+                )
                 continue
-            _line(
-                f"{tokens:>6} {kind} attention, tiles {tiles}",
-                None,
-                times,
-                need_flops=need,
-                peak_tflops=args.peak_tflops,
-            )
+            _line(f"{tokens:>6} {kind} attention, flex tiles {tiles}", None, times, need_flops=need,
+                  peak_tflops=args.peak_tflops)  # fmt: skip
     flex._KERNEL_OPTIONS = TILE_SWEEP["toolkit"]
 
 
