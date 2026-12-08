@@ -199,7 +199,8 @@ def _query_grad(blocks, partial, rstd, dlogits, n_queries: int, scale: float) ->
     """``scale * sum_positions sum_k dlogits_qk n_k``, rebuilding the normalized stack in fp32 a chunk of positions at a
     time; only a trained query pays for it."""
     n_blocks, hidden = blocks.shape[-2:]
-    blocks, partial = blocks.reshape(-1, n_blocks, hidden), partial.reshape(-1, 1, hidden)
+    positions = partial.numel() // hidden
+    blocks, partial = blocks.reshape(positions, n_blocks, hidden), partial.reshape(positions, 1, hidden)
     coefficients = dlogits[:, : n_blocks + 1, :n_queries] * rstd[:, : n_blocks + 1, None]
     dqueries = torch.zeros(n_queries, hidden, device=blocks.device, dtype=torch.float32)
     for start in range(0, partial.shape[0], _QUERY_GRAD_POSITIONS):
