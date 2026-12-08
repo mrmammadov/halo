@@ -154,8 +154,11 @@ class _AttentionResidual(torch.autograd.Function):
         rows, positions, n_blocks, hidden = blocks.shape
         n_queries = queries.shape[0]
         kp, qp = _slots(block_slots), _slots(n_queries)
-        if n_blocks + 1 > kp:
-            raise ValueError(f"{n_blocks} finished blocks exceed the kernel's {block_slots} block slots")
+        if n_blocks + 1 > block_slots:
+            raise ValueError(
+                f"{n_blocks} finished blocks and the partial one exceed the kernel's {block_slots} block slots: pass "
+                "block_slots of at least the blocks the model closes plus one"
+            )
         out = torch.empty(rows, positions, n_queries, hidden, device=blocks.device, dtype=torch.float32)
         rstd = torch.empty(rows * positions, kp, device=blocks.device, dtype=torch.float32)
         weights = torch.empty(rows * positions, kp, qp, device=blocks.device, dtype=torch.float32)
@@ -196,12 +199,13 @@ def _query_grad(blocks, partial, rstd, dlogits, n_queries: int, scale: float) ->
     """``scale * sum_positions sum_k dlogits_qk n_k``, rebuilding the normalized stack in fp32 a chunk of positions at a
     time; only a trained query pays for it."""
     n_blocks, hidden = blocks.shape[-2:]
-    stack = torch.cat([blocks.float(), partial.float().unsqueeze(-2)], dim=-2).reshape(-1, n_blocks + 1, hidden)
+    blocks, partial = blocks.reshape(-1, n_blocks, hidden), partial.reshape(-1, 1, hidden)
     coefficients = dlogits[:, : n_blocks + 1, :n_queries] * rstd[:, : n_blocks + 1, None]
     dqueries = torch.zeros(n_queries, hidden, device=blocks.device, dtype=torch.float32)
-    for start in range(0, stack.shape[0], _QUERY_GRAD_POSITIONS):
+    for start in range(0, partial.shape[0], _QUERY_GRAD_POSITIONS):
         stop = start + _QUERY_GRAD_POSITIONS
-        dqueries += torch.einsum("pkq,pkh->qh", coefficients[start:stop], stack[start:stop])
+        stack = torch.cat([blocks[start:stop].float(), partial[start:stop].float()], dim=-2)
+        dqueries += torch.einsum("pkq,pkh->qh", coefficients[start:stop], stack)
     return dqueries * scale
 
 
