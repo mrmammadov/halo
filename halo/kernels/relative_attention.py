@@ -10,11 +10,14 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# Query and key tiles of every kernel: a [64, 128] fp32 accumulator per program fits Hopper's registers at 4 warps.
-_BLOCK_M = 64
-_BLOCK_N = 64
-_NUM_WARPS = 4
-_NUM_STAGES = 2
+# Per kernel: its query tile, key tile, warps and pipeline stages, a 128-row fp32 accumulator at 8 warps filling H200's
+# registers and shared memory.
+_FWD_TILES = (128, 64, 8, 3)
+_DKV_TILES = (64, 128, 8, 3)
+_DQ_TILES = (128, 64, 8, 3)
+# The logits are formed in log2 units so each exponential is one exp2, and lse leaves the kernel in natural-log units.
+_LOG2E = 1.4426950408889634
+_LN2 = 0.6931471805599453
 # Integer arguments that change between calls of one model; specialized, a length or stride of 1 or a multiple of 16
 # would select a binary the load-time warm-up never compiled.
 _RUNTIME_INTS = [
@@ -25,20 +28,24 @@ _RUNTIME_INTS = [
 
 
 @triton.jit
-def _scores(
-    q, k, bias_ptr, first_ptr, valid_ptr, offs_m, offs_n, row, head, length, extent, scale,
-    sbb, sbh, sbt, sbe,
-):  # fmt: skip
-    """The tile's scaled logits plus relative bias, the mask of reachable keys and the mask of in-extent distances."""
-    distance = offs_m[:, None] - offs_n[None, :]
-    first = tl.load(first_ptr + row * length + offs_m, mask=offs_m < length, other=0)
-    valid_key = tl.load(valid_ptr + row * length + offs_n, mask=offs_n < length, other=0) > 0
-    reach = (distance >= 0) & (offs_n[None, :] >= first[:, None]) & valid_key[None, :] & (offs_m[:, None] < length)
-    in_extent = reach & (distance < extent)
+def _reach(offs_m, offs_n, distance, first_ptr, valid_key, row, length, masked):
+    """The tile's reachable (query, key) pairs at the scores' shape. ``masked`` false means bounds and the key tile's
+    valid flags proved every pair reachable, so the first-key load that could clear one is skipped."""
+    reach = distance >= 0
+    if masked:
+        first = tl.load(first_ptr + row * length + offs_m, mask=offs_m < length, other=0)
+        reach = reach & (offs_n[None, :] >= first[:, None]) & (offs_m[:, None] < length)
+        reach = reach & (valid_key[None, :] > 0)
+    return reach
+
+
+@triton.jit
+def _bias(bias_ptr, offs_m, distance, in_extent, row, head, sbb, sbh, sbt, sbe):
+    """The tile's relative bias over the distances under the extent, in log2 units to match the scores."""
     bias = tl.load(
         bias_ptr + row * sbb + head * sbh + offs_m[:, None] * sbt + distance * sbe, mask=in_extent, other=0.0
-    ).to(tl.float32)
-    return tl.dot(q, tl.trans(k)) * scale + bias, reach, in_extent, distance
+    )
+    return bias.to(tl.float32) * _LOG2E
 
 
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
@@ -62,12 +69,16 @@ def _relative_attention_fwd_kernel(
     m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    log2_scale = scale * _LOG2E
     # first_key is non-decreasing along a row, so the tile's first query bounds every key it reaches.
     lo = tl.load(first_ptr + row * length + start_m) // BLOCK_N * BLOCK_N
     hi = tl.minimum(start_m + BLOCK_M, length)
+    # The tile's last query bounds every key the tile reaches, so no key before it needs the reach mask.
+    last_first = tl.load(first_ptr + row * length + tl.minimum(start_m + BLOCK_M - 1, length - 1))
     for start_n in range(lo, hi, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         in_keys = offs_n < length
+        distance = offs_m[:, None] - offs_n[None, :]
         k = tl.load(
             k_ptr + row * skb + kv_head * skh + offs_n[:, None] * skt + offs_d[None, :],
             mask=in_keys[:, None],
@@ -78,19 +89,34 @@ def _relative_attention_fwd_kernel(
             mask=in_keys[:, None],
             other=0.0,
         )
-        s, reach, _, _ = _scores(
-            q, k, bias_ptr, first_ptr, valid_ptr, offs_m, offs_n, row, head, length, extent, scale, sbb, sbh, sbt, sbe
-        )
-        s = tl.where(reach, s, float("-inf"))
+        valid_key = tl.load(valid_ptr + row * length + offs_n, mask=in_keys, other=0)
+        s = tl.dot(q, tl.trans(k)) * log2_scale
+        # Bounds settle every pair of a tile unless it crosses the diagonal, a query's first key or the row's end, or the
+        # tile holds a key that is padding.
+        masked = (
+            (start_n + BLOCK_N - 1 > start_m)
+            | (start_n < last_first)
+            | (start_m + BLOCK_M > length)
+            | (start_n + BLOCK_N > length)
+            | (tl.min(valid_key) == 0)
+        )  # fmt: skip
+        reach = distance >= 0
+        if masked:
+            reach = _reach(offs_m, offs_n, distance, first_ptr, valid_key, row, length, masked)
+        # A key tile whose nearest distance is at or past the extent takes no bias.
+        if start_m - (start_n + BLOCK_N - 1) < extent:
+            s += _bias(bias_ptr, offs_m, distance, reach & (distance < extent), row, head, sbb, sbh, sbt, sbe)
+        if masked:
+            s = tl.where(reach, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-        alpha = tl.exp(m_i - m_safe)
-        p = tl.exp(s - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
+        p = tl.exp2(s - m_safe[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
     reached = l_i > 0
-    lse = tl.where(reached, m_i + tl.log(tl.where(reached, l_i, 1.0)), float("-inf"))
+    lse = tl.where(reached, (m_i + tl.log2(tl.where(reached, l_i, 1.0))) * _LN2, float("-inf"))
     sink = tl.load(sink_ptr + row * ssb + head * ssh + offs_m * sst, mask=in_row, other=0.0).to(tl.float32)
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone.
     share = tl.where(reached, tl.sigmoid(lse - sink), 0.0)
@@ -122,8 +148,10 @@ def _relative_attention_dkv_kernel(
     v = tl.load(
         v_ptr + row * svb + kv_head * svh + offs_n[:, None] * svt + offs_d[None, :], mask=in_keys[:, None], other=0.0
     )
+    valid_key = tl.load(valid_ptr + row * length + offs_n, mask=in_keys, other=0)
     dk = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
     dv = tl.zeros((BLOCK_N, HEAD_DIM), dtype=tl.float32)
+    log2_scale = scale * _LOG2E
     lo = start_n // BLOCK_M * BLOCK_M
     hi = tl.minimum(start_n + BLOCK_N + window - 1, length) if SLIDING else length
     for g in range(group):
@@ -142,12 +170,14 @@ def _relative_attention_dkv_kernel(
             do = tl.load(do_ptr + do_offsets, mask=in_row[:, None], other=0.0)
             lse = tl.load(lse_ptr + row_head * length + offs_m, mask=in_row, other=float("-inf"))
             delta = tl.load(delta_ptr + row_head * length + offs_m, mask=in_row, other=0.0)
-            s, reach, _, _ = _scores(
-                q, k, bias_ptr, first_ptr, valid_ptr, offs_m, offs_n, row, head, length, extent, scale,
-                sbb, sbh, sbt, sbe,
-            )  # fmt: skip
+            distance = offs_m[:, None] - offs_n[None, :]
+            s = tl.dot(q, tl.trans(k)) * log2_scale
+            reach = _reach(offs_m, offs_n, distance, first_ptr, valid_key, row, length, True)
+            # A key tile whose nearest distance is at or past the extent takes no bias.
+            if start_m - (start_n + BLOCK_N - 1) < extent:
+                s += _bias(bias_ptr, offs_m, distance, reach & (distance < extent), row, head, sbb, sbh, sbt, sbe)
             live = reach & (lse[:, None] > float("-inf"))
-            p = tl.where(live, tl.exp(s - tl.where(live, lse[:, None], 0.0)), 0.0)
+            p = tl.where(live, tl.exp2(s - tl.where(live, lse[:, None] * _LOG2E, 0.0)), 0.0)
             dv += tl.dot(tl.trans(p.to(do.dtype)), do)
             ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
             dk += tl.dot(tl.trans(ds.to(q.dtype)), q)
@@ -179,13 +209,17 @@ def _relative_attention_dq_kernel(
     lse = tl.load(lse_ptr + row_head * length + offs_m, mask=in_row, other=float("-inf"))
     delta = tl.load(delta_ptr + row_head * length + offs_m, mask=in_row, other=0.0)
     dq = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    log2_scale = scale * _LOG2E
     lo = tl.load(first_ptr + row * length + start_m) // BLOCK_N * BLOCK_N
     hi = tl.minimum(start_m + BLOCK_M, length)
+    # The tile's last query bounds every key the tile reaches, so no key before it needs the reach mask.
+    last_first = tl.load(first_ptr + row * length + tl.minimum(start_m + BLOCK_M - 1, length - 1))
     # The bias gradient, contiguous [batch, heads, seq, extent]: each (query, distance) is one key's, written once.
     dbias_base = (row_head * length + offs_m)[:, None] * extent
     for start_n in range(lo, hi, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         in_keys = offs_n < length
+        distance = offs_m[:, None] - offs_n[None, :]
         k = tl.load(
             k_ptr + row * skb + kv_head * skh + offs_n[:, None] * skt + offs_d[None, :],
             mask=in_keys[:, None],
@@ -196,14 +230,33 @@ def _relative_attention_dq_kernel(
             mask=in_keys[:, None],
             other=0.0,
         )
-        s, reach, in_extent, distance = _scores(
-            q, k, bias_ptr, first_ptr, valid_ptr, offs_m, offs_n, row, head, length, extent, scale, sbb, sbh, sbt, sbe
-        )
-        live = reach & (lse[:, None] > float("-inf"))
-        p = tl.where(live, tl.exp(s - tl.where(live, lse[:, None], 0.0)), 0.0)
+        valid_key = tl.load(valid_ptr + row * length + offs_n, mask=in_keys, other=0)
+        s = tl.dot(q, tl.trans(k)) * log2_scale
+        # Bounds settle every pair of a tile unless it crosses the diagonal, a query's first key or the row's end, or the
+        # tile holds a key that is padding.
+        masked = (
+            (start_n + BLOCK_N - 1 > start_m)
+            | (start_n < last_first)
+            | (start_m + BLOCK_M > length)
+            | (start_n + BLOCK_N > length)
+            | (tl.min(valid_key) == 0)
+        )  # fmt: skip
+        in_extent = start_m - (start_n + BLOCK_N - 1) < extent
+        reach = distance >= 0
+        if masked:
+            reach = _reach(offs_m, offs_n, distance, first_ptr, valid_key, row, length, masked)
+        extent_mask = reach & (distance < extent)
+        # A key tile whose nearest distance is at or past the extent takes no bias and writes no bias gradient.
+        if in_extent:
+            s += _bias(bias_ptr, offs_m, distance, extent_mask, row, head, sbb, sbh, sbt, sbe)
+        if masked:
+            s = tl.where(reach, s, float("-inf"))
+        live = lse[:, None] > float("-inf")
+        p = tl.where(live, tl.exp2(s - tl.where(live, lse[:, None] * _LOG2E, 0.0)), 0.0)
         ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
         dq += tl.dot(ds.to(k.dtype), k)
-        tl.store(dbias_ptr + dbias_base + distance, ds.to(dbias_ptr.dtype.element_ty), mask=in_extent)
+        if in_extent:
+            tl.store(dbias_ptr + dbias_base + distance, ds.to(dbias_ptr.dtype.element_ty), mask=extent_mask)
     tl.store(dq_ptr + (row_head * length + offs_m)[:, None] * HEAD_DIM + offs_d[None, :], (dq * scale).to(dq_ptr.dtype.element_ty), mask=in_row[:, None])  # fmt: skip
 
 
@@ -224,10 +277,11 @@ class _RelativeAttention(torch.autograd.Function):
         strides = (
             *_strides(query, 3), *_strides(key, 3), *_strides(value, 3), *bias.stride(), *_strides(sinks, 3)
         )  # fmt: skip
-        _relative_attention_fwd_kernel[(triton.cdiv(length, _BLOCK_M), batch * heads)](
+        _relative_attention_fwd_kernel[(triton.cdiv(length, _FWD_TILES[0]), batch * heads)](
             query, key, value, bias, sinks, first_key, valid_key, out, lse,
             length, heads, group, extent, *strides, scale,
-            HEAD_DIM=head_dim, BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, num_warps=_NUM_WARPS, num_stages=_NUM_STAGES,
+            HEAD_DIM=head_dim, BLOCK_M=_FWD_TILES[0], BLOCK_N=_FWD_TILES[1],
+            num_warps=_FWD_TILES[2], num_stages=_FWD_TILES[3],
         )  # fmt: skip
         ctx.save_for_backward(query, key, value, bias, sinks, first_key, valid_key, out, lse)
         ctx.scale, ctx.window = scale, window
@@ -258,16 +312,17 @@ class _RelativeAttention(torch.autograd.Function):
             *_strides(query, 3), *_strides(key, 3), *_strides(value, 3), *bias.stride(), *_strides(sinks, 3)
         )  # fmt: skip
         sliding = ctx.window is not None
-        _relative_attention_dkv_kernel[(triton.cdiv(length, _BLOCK_N), batch * key.shape[1])](
+        _relative_attention_dkv_kernel[(triton.cdiv(length, _DKV_TILES[1]), batch * key.shape[1])](
             query, key, value, bias, first_key, valid_key, scaled_dout, lse, delta, dk, dv,
             length, heads, group, extent, *strides, ctx.scale, ctx.window if sliding else 0,
-            HEAD_DIM=head_dim, BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, SLIDING=sliding,
-            num_warps=_NUM_WARPS, num_stages=_NUM_STAGES,
+            HEAD_DIM=head_dim, BLOCK_M=_DKV_TILES[0], BLOCK_N=_DKV_TILES[1], SLIDING=sliding,
+            num_warps=_DKV_TILES[2], num_stages=_DKV_TILES[3],
         )  # fmt: skip
-        _relative_attention_dq_kernel[(triton.cdiv(length, _BLOCK_M), batch * heads)](
+        _relative_attention_dq_kernel[(triton.cdiv(length, _DQ_TILES[0]), batch * heads)](
             query, key, value, bias, first_key, valid_key, scaled_dout, lse, delta, dq, dbias,
             length, heads, group, extent, *strides, ctx.scale,
-            HEAD_DIM=head_dim, BLOCK_M=_BLOCK_M, BLOCK_N=_BLOCK_N, num_warps=_NUM_WARPS, num_stages=_NUM_STAGES,
+            HEAD_DIM=head_dim, BLOCK_M=_DQ_TILES[0], BLOCK_N=_DQ_TILES[1],
+            num_warps=_DQ_TILES[2], num_stages=_DQ_TILES[3],
         )  # fmt: skip
         return dq, dk, dv, dbias, dsinks, None, None, None, None
 
