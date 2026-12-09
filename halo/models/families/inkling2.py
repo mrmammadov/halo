@@ -1,6 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals as plain matmuls."""
+stop at the start of each packed document, the block and message attention residuals as plain matmuls, and the
+per-head L2 clip on one Triton kernel per direction."""
 
 from __future__ import annotations
 
@@ -13,9 +14,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.l2_clip import l2_clip, scaled_l2_clip, warm_l2_clip_kernels, warm_scaled_l2_clip_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -26,6 +29,11 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+
+# The dtypes the L2 clip's kernel serves; any other input runs upstream's forward.
+_L2_CLIP_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_L2_CLIPS = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
+_SCALED_L2_CLIPS = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -88,6 +96,64 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return weights.transpose(-1, -2) @ stacked_states
+
+
+def _runs_clip_kernel(hidden_states: torch.Tensor) -> bool:
+    """Whether the clip's kernel serves this call: CUDA, at a dtype it compiles for, on ``[batch, seq, heads,
+    head_dim]`` states it has some of."""
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dim() == 4
+        and hidden_states.dtype in _L2_CLIP_KERNEL_DTYPES
+        and hidden_states.numel() > 0
+    )
+
+
+def _l2_clip_forward(upstream):
+    """Upstream's ``h * min(threshold / (|h| + 1e-6), 1)`` per head vector in fp32, stored in the input dtype, as one
+    kernel each way; off CUDA, at another dtype or on an empty input, upstream's own forward."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not _runs_clip_kernel(hidden_states):
+            return upstream(self, hidden_states)
+        return l2_clip(hidden_states, self.threshold)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    """The same clip of ``hidden_states * scale``, with the product formed in fp32 from the states' and the scale's own
+    dtypes, as upstream forms it; the same fall-back to upstream's forward."""
+
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if not _runs_clip_kernel(hidden_states):
+            return upstream(self, hidden_states, position_ids)
+        return scaled_l2_clip(hidden_states, self.scale, self.threshold)
+
+    return forward
+
+
+def _l2_clip_layouts(model: nn.Module) -> set[tuple[torch.device, torch.dtype, int]]:
+    """``(device, dtype, head_dim)`` of each L2 clip call ``model`` makes: a projection's heads off its weight, at the
+    weight's dtype, except behind a log-scaled wrapper, which casts the states to fp32 before the clip."""
+    layouts = set()
+    for owner in model.modules():
+        norm = getattr(owner, "norm", None)
+        inner = getattr(norm, "l2_clip", None)
+        if not isinstance(norm, _L2_CLIPS + _SCALED_L2_CLIPS) and not isinstance(inner, _L2_CLIPS):
+            continue
+        weight = owner.linear.weight
+        head_dim = getattr(owner, "head_dim", None) or owner.proj.shape[0]
+        layouts.add((weight.device, torch.float32 if isinstance(inner, _L2_CLIPS) else weight.dtype, head_dim))
+    return layouts
+
+
+def warm_l2_clips(model: nn.Module) -> None:
+    """Compile the L2 clip's kernels for every call ``model``'s CUDA modules make. Rank-local, no collective."""
+    for device, dtype, head_dim in sorted(_l2_clip_layouts(model), key=str):
+        if device.type == "cuda" and dtype in _L2_CLIP_KERNEL_DTYPES:
+            warm_l2_clip_kernels(device, dtype, head_dim)
+            warm_scaled_l2_clip_kernels(device, dtype, head_dim)
 
 
 def _relative_distance_forward(upstream):
@@ -291,6 +357,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "l2_clip": cls("L2Clip").forward,
+        "scaled_l2_clip": cls("ScaledL2Clip").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -305,6 +373,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         upstream["dynamic_short_convolution"], _CONVOLUTION_PARAMETERS, "_dynamic_short_convolution_forward"
     )
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
     verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
         ("self", "block_states", "partial_block_states"),
@@ -313,6 +385,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -326,7 +400,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the L2 clip's kernel warm-up."""
+    register_kernel_warmup(warm_l2_clips)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
