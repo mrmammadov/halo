@@ -10,11 +10,12 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# Per kernel: its query tile, key tile, warps and pipeline stages. A 64-row fp32 accumulator at 4 warps and 2 stages is
-# the fastest measured layout on H200, forward and backward alike; wider tiles are slower everywhere.
-_FWD_TILES = (64, 64, 4, 2)
+# Per kernel: its query tile, key tile, warps and pipeline stages, the fastest measured on H200. A 128-row forward tile
+# needs 8 warps (at 4 it spills); the sliding dq kernel prefers narrower key tiles, the full one does not.
+_FWD_TILES = (128, 128, 8, 2)
 _DKV_TILES = (64, 64, 4, 2)
 _DQ_TILES = (64, 64, 4, 2)
+_DQ_SLIDING_TILES = (64, 32, 4, 2)
 # The backward's logits are formed in log2 units so each exponential is one exp2, against a natural-log lse.
 _LOG2E = tl.constexpr(1.4426950408889634)
 # Integer arguments that change between calls of one model; specialized, a length or stride of 1 or a multiple of 16
@@ -325,11 +326,12 @@ class _RelativeAttention(torch.autograd.Function):
             HEAD_DIM=head_dim, BLOCK_M=_DKV_TILES[0], BLOCK_N=_DKV_TILES[1], SLIDING=sliding,
             num_warps=_DKV_TILES[2], num_stages=_DKV_TILES[3],
         )  # fmt: skip
-        _relative_attention_dq_kernel[(triton.cdiv(length, _DQ_TILES[0]), batch * heads)](
+        dq_tiles = _DQ_SLIDING_TILES if sliding else _DQ_TILES
+        _relative_attention_dq_kernel[(triton.cdiv(length, dq_tiles[0]), batch * heads)](
             query, key, value, bias, first_key, valid_key, scaled_dout, lse, delta, dq, dbias,
             length, heads, group, extent, *strides, ctx.scale,
-            HEAD_DIM=head_dim, BLOCK_M=_DQ_TILES[0], BLOCK_N=_DQ_TILES[1],
-            num_warps=_DQ_TILES[2], num_stages=_DQ_TILES[3],
+            HEAD_DIM=head_dim, BLOCK_M=dq_tiles[0], BLOCK_N=dq_tiles[1],
+            num_warps=dq_tiles[2], num_stages=dq_tiles[3],
         )  # fmt: skip
         return dq, dk, dv, dbias, dsinks, None, None, None, None
 
