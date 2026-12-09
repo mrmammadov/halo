@@ -10,14 +10,13 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# Per kernel: its query tile, key tile, warps and pipeline stages, a 128-row fp32 accumulator at 8 warps filling H200's
-# registers and shared memory.
-_FWD_TILES = (128, 64, 8, 3)
-_DKV_TILES = (64, 128, 8, 3)
-_DQ_TILES = (128, 64, 8, 3)
-# The logits are formed in log2 units so each exponential is one exp2, and lse leaves the kernel in natural-log units.
+# Per kernel: its query tile, key tile, warps and pipeline stages. A 64-row fp32 accumulator at 4 warps and 2 stages is
+# the fastest measured layout on H200, forward and backward alike; wider tiles are slower everywhere.
+_FWD_TILES = (64, 64, 4, 2)
+_DKV_TILES = (64, 64, 4, 2)
+_DQ_TILES = (64, 64, 4, 2)
+# The backward's logits are formed in log2 units so each exponential is one exp2, against a natural-log lse.
 _LOG2E = tl.constexpr(1.4426950408889634)
-_LN2 = tl.constexpr(0.6931471805599453)
 # Integer arguments that change between calls of one model; specialized, a length or stride of 1 or a multiple of 16
 # would select a binary the load-time warm-up never compiled.
 _RUNTIME_INTS = [
@@ -25,6 +24,23 @@ _RUNTIME_INTS = [
     "sqb", "sqh", "sqt", "skb", "skh", "skt", "svb", "svh", "svt",
     "sbb", "sbh", "sbt", "sbe", "ssb", "ssh", "sst",
 ]  # fmt: skip
+
+
+@triton.jit
+def _scores(
+    q, k, bias_ptr, first_ptr, valid_ptr, offs_m, offs_n, row, head, length, extent, scale,
+    sbb, sbh, sbt, sbe,
+):  # fmt: skip
+    """The tile's scaled logits plus relative bias, the mask of reachable keys and the mask of in-extent distances."""
+    distance = offs_m[:, None] - offs_n[None, :]
+    first = tl.load(first_ptr + row * length + offs_m, mask=offs_m < length, other=0)
+    valid_key = tl.load(valid_ptr + row * length + offs_n, mask=offs_n < length, other=0) > 0
+    reach = (distance >= 0) & (offs_n[None, :] >= first[:, None]) & valid_key[None, :] & (offs_m[:, None] < length)
+    in_extent = reach & (distance < extent)
+    bias = tl.load(
+        bias_ptr + row * sbb + head * sbh + offs_m[:, None] * sbt + distance * sbe, mask=in_extent, other=0.0
+    ).to(tl.float32)
+    return tl.dot(q, tl.trans(k)) * scale + bias, reach, in_extent, distance
 
 
 @triton.jit
@@ -69,16 +85,12 @@ def _relative_attention_fwd_kernel(
     m_i = tl.full((BLOCK_M,), float("-inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
-    log2_scale = scale * _LOG2E
     # first_key is non-decreasing along a row, so the tile's first query bounds every key it reaches.
     lo = tl.load(first_ptr + row * length + start_m) // BLOCK_N * BLOCK_N
     hi = tl.minimum(start_m + BLOCK_M, length)
-    # The tile's last query bounds every key the tile reaches, so no key before it needs the reach mask.
-    last_first = tl.load(first_ptr + row * length + tl.minimum(start_m + BLOCK_M - 1, length - 1))
     for start_n in range(lo, hi, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         in_keys = offs_n < length
-        distance = offs_m[:, None] - offs_n[None, :]
         k = tl.load(
             k_ptr + row * skb + kv_head * skh + offs_n[:, None] * skt + offs_d[None, :],
             mask=in_keys[:, None],
@@ -89,34 +101,19 @@ def _relative_attention_fwd_kernel(
             mask=in_keys[:, None],
             other=0.0,
         )
-        valid_key = tl.load(valid_ptr + row * length + offs_n, mask=in_keys, other=0)
-        s = tl.dot(q, tl.trans(k)) * log2_scale
-        # Bounds settle every pair of a tile unless it crosses the diagonal, a query's first key or the row's end, or the
-        # tile holds a key that is padding.
-        masked = (
-            (start_n + BLOCK_N - 1 > start_m)
-            | (start_n < last_first)
-            | (start_m + BLOCK_M > length)
-            | (start_n + BLOCK_N > length)
-            | (tl.min(valid_key) == 0)
-        )  # fmt: skip
-        reach = distance >= 0
-        if masked:
-            reach = _reach(offs_m, offs_n, distance, first_ptr, valid_key, row, length, masked)
-        # A key tile whose nearest distance is at or past the extent takes no bias.
-        if start_m - (start_n + BLOCK_N - 1) < extent:
-            s += _bias(bias_ptr, offs_m, distance, reach & (distance < extent), row, head, sbb, sbh, sbt, sbe)
-        if masked:
-            s = tl.where(reach, s, float("-inf"))
+        s, reach, _, _ = _scores(
+            q, k, bias_ptr, first_ptr, valid_ptr, offs_m, offs_n, row, head, length, extent, scale, sbb, sbh, sbt, sbe
+        )
+        s = tl.where(reach, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-        alpha = tl.exp2(m_i - m_safe)
-        p = tl.exp2(s - m_safe[:, None])
+        alpha = tl.exp(m_i - m_safe)
+        p = tl.exp(s - m_safe[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
     reached = l_i > 0
-    lse = tl.where(reached, (m_i + tl.log2(tl.where(reached, l_i, 1.0))) * _LN2, float("-inf"))
+    lse = tl.where(reached, m_i + tl.log(tl.where(reached, l_i, 1.0)), float("-inf"))
     sink = tl.load(sink_ptr + row * ssb + head * ssh + offs_m * sst, mask=in_row, other=0.0).to(tl.float32)
     # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone.
     share = tl.where(reached, tl.sigmoid(lse - sink), 0.0)
