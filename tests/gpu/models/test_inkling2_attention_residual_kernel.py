@@ -29,7 +29,7 @@ FLOORS = {torch.float32: 2e-6, torch.bfloat16: 2e-3}
 STOCK_ERROR_RATIO = 1.5
 CONTROL_MARGIN = 10.0
 # (finished blocks, queries, width): none, one and up to Mini's five finished blocks; one, three and four queries;
-# Mini's width, one off the 64 tile and one under it.
+# Mini's width and two narrower ones, each short of a power of two so a row's tile masks columns.
 CASES = ((0, 1, 300), (1, 1, 2304), (3, 3, 2304), (5, 4, 2304), (4, 4, 300), (2, 3, 40))
 POSITIONS = (2, 19)
 MODEL_FP32_LOSS_TOL = 1e-5

@@ -1,7 +1,8 @@
 """Triton kernels for Inkling 2's attention residual: learned queries attend over a position's finished blocks and its
 partial one, each normalized by a weightless RMS norm, as one autograd function. One program serves one position and
-reads its blocks twice each way, so the fp32 stack of normalized blocks the eager form builds never reaches memory;
-no atomic, so a run is repeatable."""
+holds a whole row in registers: the forward reads each row once under an online softmax, the backward once more from
+the saved norms, weights and output, so the eager form's fp32 stack never reaches memory; no atomic, so a run is
+repeatable."""
 
 from __future__ import annotations
 
@@ -10,9 +11,10 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-# One program's columns, a power of two as ``tl.arange`` takes; small enough that a block-by-query-by-column product
-# of up to 16 x 4 x 64 fp32 stays in registers.
-_BLOCK = 64
+# Eight warps give a thread 255 registers, the most any warp count allows; at Inkling-2-Mini's width (a 4,096-column
+# tile) and four queries the forward's query and accumulator tiles and two rows, or the backward's gradient and query
+# tiles, a row and its gradient, hold about 160 of them, which leaves addresses and temporaries room without a spill.
+_NUM_WARPS = 8
 # Positions whose fp32 block stack the query gradient holds at once.
 _QUERY_GRAD_POSITIONS = 1024
 # Integer arguments that change between calls of one model: specialized, a stride or a count of 1 or a multiple of 16
@@ -21,13 +23,12 @@ _RUNTIME_INTS = ["positions_per_row", "n_blocks", "n_queries", "s_bb", "s_bt", "
 
 
 @triton.jit
-def _load_stack(blocks_ptr, partial_ptr, block_base, partial_base, cols, in_col, n_blocks, KP: tl.constexpr):
-    """The ``[KP, BLOCK]`` fp32 tile of a position's blocks, then its partial block, then zeros."""
-    k = tl.arange(0, KP)
-    mask = (k < n_blocks)[:, None] & in_col[None, :]
-    blocks = tl.load(blocks_ptr + block_base[:, None] + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    partial = tl.load(partial_ptr + partial_base + cols, mask=in_col, other=0.0).to(tl.float32)
-    return tl.where((k == n_blocks)[:, None], partial[None, :], blocks)
+def _load_row(blocks_ptr, partial_ptr, block_base, partial_base, s_bk, k, n_blocks, cols, in_col):
+    """Row ``k`` of a position's stack in fp32: finished block ``k``, the partial block at ``n_blocks``, past it zeros
+    without a load."""
+    block = tl.load(blocks_ptr + block_base + k * s_bk + cols, mask=in_col & (k < n_blocks), other=0.0)
+    partial = tl.load(partial_ptr + partial_base + cols, mask=in_col & (k == n_blocks), other=0.0)
+    return block.to(tl.float32) + partial.to(tl.float32)
 
 
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
@@ -38,90 +39,82 @@ def _residual_fwd_kernel(
 ):  # fmt: skip
     position = tl.program_id(0).to(tl.int64)
     row, t = position // positions_per_row, position % positions_per_row
-    k, q = tl.arange(0, KP), tl.arange(0, QP)
-    block_base = row * s_bb + t * s_bt + k * s_bk
-    partial_base = row * s_pb + t * s_pt
-    squares = tl.zeros((KP,), dtype=tl.float32)
-    dots = tl.zeros((KP, QP), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        x = _load_stack(blocks_ptr, partial_ptr, block_base, partial_base, cols, in_col, n_blocks, KP)
-        queries = tl.load(
-            query_ptr + q[:, None] * hidden + cols[None, :], mask=(q < n_queries)[:, None] & in_col[None, :], other=0.0
-        )
-        squares += tl.sum(x * x, axis=1)
-        dots += tl.sum(x[:, None, :] * queries[None, :, :], axis=2)
-    rstd = tl.rsqrt(squares / hidden + eps)
-    logits = tl.where((k <= n_blocks)[:, None], dots * rstd[:, None] * scale, float("-inf"))
-    exps = tl.exp(logits - tl.max(logits, axis=0)[None, :])
-    weights = exps / tl.sum(exps, axis=0)[None, :]
-    tl.store(rstd_ptr + position * KP + k, rstd)
-    tl.store(weight_ptr + position * KP * QP + k[:, None] * QP + q[None, :], weights)
-    coefficients = weights * rstd[:, None]
-    out_base = position * n_queries * hidden + q[:, None] * hidden
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        x = _load_stack(blocks_ptr, partial_ptr, block_base, partial_base, cols, in_col, n_blocks, KP)
-        out = tl.sum(coefficients[:, :, None] * x[:, None, :], axis=0)
-        tl.store(out_ptr + out_base + cols[None, :], out, mask=(q < n_queries)[:, None] & in_col[None, :])
+    slots, q, cols = tl.arange(0, KP), tl.arange(0, QP), tl.arange(0, BLOCK)
+    in_col = cols < hidden
+    query_mask = (q < n_queries)[:, None] & in_col[None, :]
+    queries = tl.load(query_ptr + q[:, None] * hidden + cols[None, :], mask=query_mask, other=0.0)
+    block_base, partial_base = row * s_bb + t * s_bt, row * s_pb + t * s_pt
+    # A block stride past 2**31 / slots would wrap in int32.
+    s_bk = s_bk.to(tl.int64)
+    row_max = tl.full((QP,), float("-inf"), dtype=tl.float32)
+    denominator = tl.zeros((QP,), dtype=tl.float32)
+    acc = tl.zeros((QP, BLOCK), dtype=tl.float32)
+    logits = tl.full((KP, QP), float("-inf"), dtype=tl.float32)
+    following = _load_row(blocks_ptr, partial_ptr, block_base, partial_base, s_bk, 0, n_blocks, cols, in_col)
+    for k in range(0, n_blocks + 1):
+        x = following
+        # Issued before this row's reductions, which then hide its latency.
+        following = _load_row(blocks_ptr, partial_ptr, block_base, partial_base, s_bk, k + 1, n_blocks, cols, in_col)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+        normed = x * rstd
+        logit = tl.sum(normed[None, :] * queries, axis=1) * scale
+        new_max = tl.maximum(row_max, logit)
+        rescale = tl.exp(row_max - new_max)
+        p = tl.exp(logit - new_max)
+        denominator = denominator * rescale + p
+        acc = acc * rescale[:, None] + p[:, None] * normed[None, :]
+        row_max = new_max
+        logits = tl.where((slots == k)[:, None], logit[None, :], logits)
+        tl.store(rstd_ptr + position * KP + k, rstd)
+    weights = tl.exp(logits - row_max[None, :]) / denominator[None, :]
+    tl.store(weight_ptr + position * KP * QP + slots[:, None] * QP + q[None, :], weights)
+    out_offsets = position * n_queries * hidden + q[:, None] * hidden + cols[None, :]
+    tl.store(out_ptr + out_offsets, acc / denominator[:, None], mask=query_mask)
 
 
 @triton.jit(do_not_specialize=_RUNTIME_INTS)
 def _residual_bwd_kernel(
-    blocks_ptr, partial_ptr, query_ptr, grad_ptr, rstd_ptr, weight_ptr, dblocks_ptr, dpartial_ptr, dlogits_ptr,
+    blocks_ptr, partial_ptr, query_ptr, out_ptr, grad_ptr, rstd_ptr, weight_ptr, dblocks_ptr, dpartial_ptr, dlogits_ptr,
     positions_per_row, n_blocks, n_queries, hidden, s_bb, s_bt, s_bk, s_pb, s_pt, scale,
     KP: tl.constexpr, QP: tl.constexpr, BLOCK: tl.constexpr,
 ):  # fmt: skip
     # With n_k = r_k x_k, s_qk = scale q_q.n_k, w = softmax_k(s) and out_q = sum_k w_qk n_k: g_qk = dout_q.n_k,
-    # ds_qk = w_qk (g_qk - sum_j w_qj g_qj), dn_k = sum_q (w_qk dout_q + scale ds_qk q_q), and the weightless norm's
-    # dx_k = r_k (dn_k - n_k mean(dn_k n_k)), where dn_k.n_k = sum_q (w_qk g_qk + ds_qk s_qk) needs no third pass.
+    # ds_qk = w_qk (g_qk - dout_q.out_q), dn_k = sum_q (w_qk dout_q + scale ds_qk q_q), and the weightless norm's
+    # dx_k = r_k (dn_k - n_k mean(dn_k n_k)), where dn_k.n_k = sum_q (w_qk g_qk + ds_qk s_qk). The saved output gives
+    # sum_j w_qj g_qj = dout_q.out_q up front, so each row's gradient needs that row alone.
     position = tl.program_id(0).to(tl.int64)
     row, t = position // positions_per_row, position % positions_per_row
-    k, q = tl.arange(0, KP), tl.arange(0, QP)
-    in_q = q < n_queries
-    block_base = row * s_bb + t * s_bt + k * s_bk
-    partial_base = row * s_pb + t * s_pt
-    grad_base = position * n_queries * hidden + q[:, None] * hidden
-    rstd = tl.load(rstd_ptr + position * KP + k)
-    weights = tl.load(weight_ptr + position * KP * QP + k[:, None] * QP + q[None, :])
-    grad_dots = tl.zeros((KP, QP), dtype=tl.float32)
-    dots = tl.zeros((KP, QP), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        x = _load_stack(blocks_ptr, partial_ptr, block_base, partial_base, cols, in_col, n_blocks, KP)
-        q_mask = in_q[:, None] & in_col[None, :]
-        grad = tl.load(grad_ptr + grad_base + cols[None, :], mask=q_mask, other=0.0)
-        queries = tl.load(query_ptr + q[:, None] * hidden + cols[None, :], mask=q_mask, other=0.0)
-        grad_dots += tl.sum(x[:, None, :] * grad[None, :, :], axis=2)
-        dots += tl.sum(x[:, None, :] * queries[None, :, :], axis=2)
-    g = grad_dots * rstd[:, None]
-    dlogits = weights * (g - tl.sum(weights * g, axis=0)[None, :])
-    projection = (tl.sum(weights * g, axis=1) + tl.sum(dlogits * dots * rstd[:, None] * scale, axis=1)) / hidden
-    tl.store(dlogits_ptr + position * KP * QP + k[:, None] * QP + q[None, :], dlogits)
-    is_block = k < n_blocks
-    dblock_base = position * n_blocks * hidden + k * hidden
-    dpartial_base = position * hidden
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        x = _load_stack(blocks_ptr, partial_ptr, block_base, partial_base, cols, in_col, n_blocks, KP)
-        q_mask = in_q[:, None] & in_col[None, :]
-        grad = tl.load(grad_ptr + grad_base + cols[None, :], mask=q_mask, other=0.0)
-        queries = tl.load(query_ptr + q[:, None] * hidden + cols[None, :], mask=q_mask, other=0.0)
-        dnormed = tl.sum(weights[:, :, None] * grad[None, :, :], axis=1)
-        dnormed += scale * tl.sum(dlogits[:, :, None] * queries[None, :, :], axis=1)
-        normed = x * rstd[:, None]
-        dx = rstd[:, None] * (dnormed - normed * projection[:, None])
+    q, cols = tl.arange(0, QP), tl.arange(0, BLOCK)
+    in_col = cols < hidden
+    query_mask = (q < n_queries)[:, None] & in_col[None, :]
+    out_offsets = position * n_queries * hidden + q[:, None] * hidden + cols[None, :]
+    grad = tl.load(grad_ptr + out_offsets, mask=query_mask, other=0.0)
+    grad_dot_out = tl.sum(grad * tl.load(out_ptr + out_offsets, mask=query_mask, other=0.0), axis=1)
+    queries = tl.load(query_ptr + q[:, None] * hidden + cols[None, :], mask=query_mask, other=0.0)
+    block_base, partial_base = row * s_bb + t * s_bt, row * s_pb + t * s_pt
+    s_bk = s_bk.to(tl.int64)
+    for k in range(0, n_blocks + 1):
+        x = _load_row(blocks_ptr, partial_ptr, block_base, partial_base, s_bk, k, n_blocks, cols, in_col)
+        rstd = tl.load(rstd_ptr + position * KP + k)
+        weights = tl.load(weight_ptr + position * KP * QP + k * QP + q)
+        normed = x * rstd
+        g = tl.sum(grad * normed[None, :], axis=1)
+        logit = tl.sum(queries * normed[None, :], axis=1) * scale
+        dlogit = weights * (g - grad_dot_out)
+        dnormed = tl.sum(weights[:, None] * grad + (scale * dlogit)[:, None] * queries, axis=0)
+        projection = tl.sum(weights * g + dlogit * logit, axis=0) / hidden
+        dx = rstd * (dnormed - normed * projection)
+        tl.store(dlogits_ptr + position * KP * QP + k * QP + q, dlogit)
         tl.store(
-            dblocks_ptr + dblock_base[:, None] + cols[None, :],
+            dblocks_ptr + (position * n_blocks + k) * hidden + cols,
             dx.to(dblocks_ptr.dtype.element_ty),
-            mask=is_block[:, None] & in_col[None, :],
+            mask=in_col & (k < n_blocks),
         )
-        partial_dx = tl.sum(tl.where((k == n_blocks)[:, None], dx, 0.0), axis=0)
-        tl.store(dpartial_ptr + dpartial_base + cols, partial_dx.to(dpartial_ptr.dtype.element_ty), mask=in_col)
+        tl.store(
+            dpartial_ptr + position * hidden + cols,
+            dx.to(dpartial_ptr.dtype.element_ty),
+            mask=in_col & (k == n_blocks),
+        )
 
 
 def _slots(n: int) -> int:
@@ -167,16 +160,16 @@ class _AttentionResidual(torch.autograd.Function):
         _residual_fwd_kernel[(rows * positions,)](
             block_arg, partial, queries, out, rstd, weights,
             positions, n_blocks, n_queries, hidden, *blocks.stride()[:3], *partial.stride()[:2], eps, hidden**-0.5,
-            KP=kp, QP=qp, BLOCK=_BLOCK,
+            KP=kp, QP=qp, BLOCK=triton.next_power_of_2(hidden), num_warps=_NUM_WARPS,
         )  # fmt: skip
-        ctx.save_for_backward(blocks, partial, queries, rstd, weights)
+        ctx.save_for_backward(blocks, partial, queries, rstd, weights, out)
         ctx.dims = (kp, qp, hidden**-0.5)
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        blocks, partial, queries, rstd, weights = ctx.saved_tensors
+        blocks, partial, queries, rstd, weights, out = ctx.saved_tensors
         kp, qp, scale = ctx.dims
         rows, positions, n_blocks, hidden = blocks.shape
         grad_out = grad_out.float().contiguous()
@@ -185,9 +178,9 @@ class _AttentionResidual(torch.autograd.Function):
         dlogits = torch.empty_like(weights)
         block_arg, dblock_arg = (blocks, dblocks) if n_blocks else (partial, dpartial)
         _residual_bwd_kernel[(rows * positions,)](
-            block_arg, partial, queries, grad_out, rstd, weights, dblock_arg, dpartial, dlogits,
+            block_arg, partial, queries, out, grad_out, rstd, weights, dblock_arg, dpartial, dlogits,
             positions, n_blocks, queries.shape[0], hidden, *blocks.stride()[:3], *partial.stride()[:2], scale,
-            KP=kp, QP=qp, BLOCK=_BLOCK,
+            KP=kp, QP=qp, BLOCK=triton.next_power_of_2(hidden), num_warps=_NUM_WARPS,
         )  # fmt: skip
         dqueries = None
         if ctx.needs_input_grad[2]:
@@ -216,7 +209,8 @@ def attention_residual(
     """``softmax_blocks(norm(stack) @ queries.T / sqrt(hidden)).T @ norm(stack)`` as ``[batch, seq, num_queries,
     hidden]`` fp32, where ``stack`` is a position's finished ``block_states`` then ``partial_block_states``, ``norm`` the
     weightless RMS norm in fp32, and ``block_slots`` at least the finished blocks plus one, fixed per model so every call
-    shares one binary. Raises on another layout or on more blocks than the slots hold."""
+    shares one binary. The output is saved for the backward, so an in-place change to it before then raises there.
+    Raises on another layout or on more blocks than the slots hold."""
     return _AttentionResidual.apply(block_states, partial_block_states, queries, eps, block_slots)
 
 
