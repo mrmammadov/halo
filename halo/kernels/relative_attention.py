@@ -211,8 +211,6 @@ def _relative_attention_dq_kernel(
     hi = tl.minimum(start_m + BLOCK_M, length)
     # The tile's last query bounds every key the tile reaches, so no key before it needs the reach mask.
     last_first = tl.load(first_ptr + row * length + tl.minimum(start_m + BLOCK_M - 1, length - 1))
-    # The bias gradient, contiguous [batch, heads, seq, extent]: each (query, distance) is one key's, written once.
-    dbias_base = (row_head * length + offs_m)[:, None] * extent
     for start_n in range(lo, hi, BLOCK_N):
         offs_n = start_n + tl.arange(0, BLOCK_N)
         in_keys = offs_n < length
@@ -253,7 +251,12 @@ def _relative_attention_dq_kernel(
         ds = p * (tl.dot(do, tl.trans(v)) - delta[:, None])
         dq += tl.dot(ds.to(k.dtype), k)
         if in_extent:
-            tl.store(dbias_ptr + dbias_base + distance, ds.to(dbias_ptr.dtype.element_ty), mask=extent_mask)
+            # The gradient lands in the bias's own layout, one key's per (query, distance), written once.
+            tl.store(
+                dbias_ptr + row * sbb + head * sbh + offs_m[:, None] * sbt + distance * sbe,
+                ds.to(dbias_ptr.dtype.element_ty),
+                mask=extent_mask,
+            )
     tl.store(dq_ptr + (row_head * length + offs_m)[:, None] * HEAD_DIM + offs_d[None, :], (dq * scale).to(dq_ptr.dtype.element_ty), mask=in_row[:, None])  # fmt: skip
 
 
@@ -304,7 +307,14 @@ class _RelativeAttention(torch.autograd.Function):
         dq = torch.empty(query.shape, device=query.device, dtype=query.dtype)
         dk = torch.empty(key.shape, device=key.device, dtype=key.dtype)
         dv = torch.empty(value.shape, device=value.device, dtype=value.dtype)
-        dbias = torch.zeros(batch, heads, length, extent, device=bias.device, dtype=bias.dtype)
+        # In the bias's own layout: a contiguous dbias would cost autograd a copy of every layer's gradient.
+        dbias = torch.zeros_like(bias)
+        if dbias.stride() != bias.stride():
+            raise RuntimeError(
+                f"relative attention: dbias has strides {dbias.stride()} where bias has {bias.stride()}, because "
+                "torch.zeros_like keeps a layout only when it is dense; the dq kernel writes dbias at bias.stride() "
+                "offsets, so make the bias a dense tensor before the attention"
+            )
         strides = (
             *_strides(query, 3), *_strides(key, 3), *_strides(value, 3), *bias.stride(), *_strides(sinks, 3)
         )  # fmt: skip
