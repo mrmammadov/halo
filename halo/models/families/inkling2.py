@@ -367,11 +367,15 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
     if kernel_size not in cache:
         positions = position_ids[0]
         index = torch.arange(positions.shape[0], device=positions.device)
+        lags = torch.arange(1, kernel_size, device=positions.device)[:, None]
+        crossing = (positions < lags) & (index >= lags)
         taps = []
-        for lag in range(1, kernel_size):
-            tokens = torch.nonzero((positions < lag) & (index >= lag)).squeeze(-1)
-            if tokens.numel():
-                taps.append((lag, tokens))
+        # One device read-back decides a one-document row, where each lag's nonzero would read back on its own.
+        if bool(crossing.any()):
+            for lag, row in enumerate(crossing, start=1):
+                tokens = torch.nonzero(row).squeeze(-1)
+                if tokens.numel():
+                    taps.append((lag, tokens))
         cache[kernel_size] = tuple(taps)
     return cache[kernel_size]
 

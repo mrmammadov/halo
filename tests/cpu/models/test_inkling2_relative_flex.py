@@ -23,7 +23,7 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
-from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
+from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches, crossing_taps
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
 from tests.common.composite_rows import composite_model_and_rows
@@ -289,6 +289,23 @@ def test_a_batch_with_one_document_per_row_runs_with_per_row_positions():
         with_positions = _logits(model, INKLING2_RELATIVE_FLEX, input_ids, position_ids=position_ids)
         without = _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
     assert torch.equal(with_positions, without)
+
+
+@pytest.mark.parametrize("documents", [DOCUMENTS, (2, 1, 5), (LENGTH,)], ids=["packed", "short documents", "one"])
+def test_the_crossing_taps_are_each_lags_tokens_past_a_document_start(documents):
+    """A one-document row reads no tap indices back from the device."""
+    position_ids = _packed_positions(documents)
+    positions, index = position_ids[0], torch.arange(position_ids.shape[1])
+    expected = []
+    for lag in range(1, 4):
+        tokens = ((positions < lag) & (index >= lag)).nonzero().squeeze(-1)
+        if tokens.numel():
+            expected.append((lag, tokens))
+    with mock.patch.object(torch, "nonzero", wraps=torch.nonzero) as nonzero:
+        taps = crossing_taps(position_ids, 4)
+    assert [lag for lag, _ in taps] == [lag for lag, _ in expected]
+    assert all(torch.equal(tokens, want) for (_, tokens), (_, want) in zip(taps, expected, strict=True))
+    assert nonzero.call_count == (0 if len(documents) == 1 else 3)
 
 
 def test_generation_decodes_on_the_eager_attention():
