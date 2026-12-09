@@ -16,8 +16,8 @@ _FWD_TILES = (128, 64, 8, 3)
 _DKV_TILES = (64, 128, 8, 3)
 _DQ_TILES = (128, 64, 8, 3)
 # The logits are formed in log2 units so each exponential is one exp2, and lse leaves the kernel in natural-log units.
-_LOG2E = 1.4426950408889634
-_LN2 = 0.6931471805599453
+_LOG2E = tl.constexpr(1.4426950408889634)
+_LN2 = tl.constexpr(0.6931471805599453)
 # Integer arguments that change between calls of one model; specialized, a length or stride of 1 or a multiple of 16
 # would select a binary the load-time warm-up never compiled.
 _RUNTIME_INTS = [
