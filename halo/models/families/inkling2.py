@@ -1,7 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals and the weightless RMS
-norm each on one Triton kernel per direction (the residuals as plain matmuls off CUDA)."""
+stop at the start of each packed document, the block and message attention residuals and the weightless RMS norm
+each on one Triton kernel per direction (the residuals as plain matmuls off CUDA), and the message gates' norms and mix
+on two."""
 
 from __future__ import annotations
 
@@ -15,7 +16,13 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.attention_residual import attention_residual, warm_attention_residual_kernels
-from halo.kernels.gated_residual import unweighted_rms_norm, warm_unweighted_rms_norm_kernels
+from halo.kernels.gated_residual import (
+    message_gate_mix,
+    message_gate_norms,
+    unweighted_rms_norm,
+    warm_message_gate_kernels,
+    warm_unweighted_rms_norm_kernels,
+)
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -31,7 +38,7 @@ UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAtten
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
-# The dtypes the weightless norm's kernel serves; any other input runs upstream's forward.
+# The dtypes the weightless norm's kernel serves, and the message gate's norms store; any other runs upstream's form.
 _NORM_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _KEY_VALUE_PROJECTIONS = (
     inkling2_modeling.Inkling2KeyValueProjection,
@@ -40,8 +47,7 @@ _KEY_VALUE_PROJECTIONS = (
 _UNWEIGHTED_NORMS = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
 # The dtypes the attention residual's kernel serves; any other input runs the matmul forward.
 _RESIDUAL_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-# The block residuals and Mini's message residuals. Off CUDA each normalizes an fp32 stack of hidden-width states, and
-# Mini's message gates normalize fp32 hidden-width states as well.
+# The block residuals and Mini's message residuals. Off CUDA each normalizes an fp32 stack of hidden-width states.
 _RESIDUALS = (
     inkling2_modeling.Inkling2BlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
@@ -143,14 +149,22 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``, its norms and its tanh-gated mix one Triton kernel
+    each way on CUDA. Upstream runs the two gate projections on fp32 inputs against the weights it pins to fp32,
+    which the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
-    gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
-    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
-    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
-    return (1 - forget_gate) * hidden_states + message_gate * message
+    gate_dtype = self.down_proj.weight.dtype
+    fused = hidden_states.is_cuda and gate_dtype in _NORM_KERNEL_DTYPES and hidden_states.numel() > 0
+    if fused:
+        gate_hidden_states = message_gate_norms(hidden_states, message, self.norm.eps, gate_dtype)
+    else:
+        gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1).to(gate_dtype)
+    gate_hidden_states = self.down_proj(gate_hidden_states).float()
+    forget_gate = _gate_projection(self.forget_gate_proj, gate_hidden_states)
+    message_gate = _gate_projection(self.message_gate_proj, gate_hidden_states)
+    if fused:
+        return message_gate_mix(forget_gate, message_gate, hidden_states, message)
+    return (1 - torch.tanh(forget_gate)) * hidden_states + torch.tanh(message_gate) * message
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
@@ -200,6 +214,18 @@ def warm_unweighted_rms_norms(model: nn.Module) -> None:
     for device, dtype, width in sorted(_unweighted_norm_layouts(model), key=str):
         if device.type == "cuda" and dtype in _NORM_KERNEL_DTYPES:
             warm_unweighted_rms_norm_kernels(device, dtype, width)
+
+
+def warm_message_gates(model: nn.Module) -> None:
+    """Compile the message gate's kernels for every CUDA message gate of ``model``. Rank-local, no collective."""
+    layouts = set()
+    for module in model.modules():
+        if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate):
+            weight = module.down_proj.weight
+            layouts.add((weight.device, weight.dtype, weight.shape[-1] // 2))
+    for device, dtype, width in sorted(layouts, key=str):
+        if device.type == "cuda" and dtype in _NORM_KERNEL_DTYPES:
+            warm_message_gate_kernels(device, dtype, width)
 
 
 def _relative_distance_forward(upstream):
@@ -446,6 +472,7 @@ def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the warm-ups of their Triton kernels."""
     register_kernel_warmup(warm_unweighted_rms_norms)
     register_kernel_warmup(warm_attention_residuals)
+    register_kernel_warmup(warm_message_gates)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
