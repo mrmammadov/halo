@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
-residual, 8,192 tokens, one and three queries: the toolkit's matmul forward matches upstream's residual, which
-transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
+residual, 8,192 tokens, one and three queries: the toolkit's forward, the residual kernel on CUDA, matches upstream's
+residual, which transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
 
 import time
 from types import SimpleNamespace
@@ -15,6 +15,8 @@ from tests.common.rank_log import log
 
 DEV = "cuda"
 HIDDEN, BLOCKS, TOKENS = 4608, 8, 8192
+# 28 layers in blocks of 4 close seven blocks after the embedding's: the eight finished ones above, plus the partial.
+LAYERS, LAYERS_PER_BLOCK = 28, 4
 
 
 def _scored(forward, module, block_states, partial, probe):
@@ -33,7 +35,12 @@ def _scored(forward, module, block_states, partial, probe):
 
 
 def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
-    config = SimpleNamespace(hidden_size=HIDDEN, _attn_implementation="eager")
+    config = SimpleNamespace(
+        hidden_size=HIDDEN,
+        num_hidden_layers=LAYERS,
+        n_layers_per_attn_res_block=LAYERS_PER_BLOCK,
+        _attn_implementation="eager",
+    )
     module = Inkling2BlockAttentionResidual(config, num_queries=num_queries).to(DEV)
     generator = torch.Generator(device=DEV).manual_seed(num_queries)
     torch.nn.init.normal_(module.query, std=1.0, generator=generator)

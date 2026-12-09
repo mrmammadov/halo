@@ -110,7 +110,8 @@ def check_negative_controls_fail() -> None:
     assert fused <= bound
 
     def lost_gradient(ctx, grad_out):
-        return torch.zeros_like(ctx.saved_tensors[0]), None, None
+        x, scale = ctx.saved_tensors
+        return torch.zeros_like(x), torch.zeros_like(scale), None
 
     with mock.patch.object(kernels._ScaledL2Clip, "backward", lost_gradient):
         broken = _worst(_vjp(scaled_l2_clip, (x, scale, THRESHOLD), cotangent), reference)
@@ -132,15 +133,15 @@ def check_the_modules_run_the_kernels_on_cuda_only() -> None:
             clip(x.double())
             clip(x[:0])
             assert kernel.call_count == 1, f"{plain.__name__}: a CPU, fp64 or empty input ran the kernel"
-        module = scaled(x.shape[-2], x.shape[-1], THRESHOLD)
+        module = scaled(x.shape[-2], x.shape[-1], THRESHOLD).to(DEV)
         with mock.patch.object(family, "scaled_l2_clip", wraps=scaled_l2_clip) as kernel:
             out = module(x)
             assert kernel.call_count == 1, f"{scaled.__name__}: a CUDA bf16 input did not run the kernel"
             upstream_out = _upstream_scaled_l2_clip(x, module.scale.detach(), THRESHOLD)
             torch.testing.assert_close(out, upstream_out, rtol=1e-2, atol=1e-2)
-            module(x.cpu())
             module(x.double())
             module(x[:0])
+            module.cpu()(x.cpu())
             assert kernel.call_count == 1, f"{scaled.__name__}: a CPU, fp64 or empty input ran the kernel"
 
 
