@@ -29,8 +29,12 @@ _SCALARS = (bool, int, float, str)
 # Set on a forward's ``position_ids``: whether its rows restart.
 _RESTARTS_ATTR = "_inkling2_graph_restarts"
 
-_captured: dict[tuple[int, bool, tuple], _LayerGraph] = {}
-_adapter_only_layers: dict[int, bool] = {}
+# Set on each decoder layer: its recordings by (grad mode, signature), and whether it trains adapters only. Held on the
+# layer, not keyed by ``id()``, so a later model's layer never meets an earlier one's.
+_GRAPHS_ATTR = "_inkling2_layer_graphs"
+_ADAPTERS_ONLY_ATTR = "_inkling2_trains_adapters_only"
+
+_recorded = 0
 _budget_logged = False
 
 
@@ -186,12 +190,13 @@ def _restarts(position_ids: torch.Tensor) -> bool:
 def _trains_adapters_only(layer) -> bool:
     """Whether every trainable parameter of ``layer`` is a LoRA adapter's, the frozen-base run the recordings are
     verified on, read once per layer."""
-    key = id(layer)
-    if key not in _adapter_only_layers:
-        _adapter_only_layers[key] = all(
+    adapters_only = layer.__dict__.get(_ADAPTERS_ONLY_ATTR)
+    if adapters_only is None:
+        adapters_only = all(
             ".lora_" in name for name, parameter in layer.named_parameters() if parameter.requires_grad
         )
-    return _adapter_only_layers[key]
+        layer.__dict__[_ADAPTERS_ONLY_ATTR] = adapters_only
+    return adapters_only
 
 
 def _supports_layer_graph(layer, args: tuple, kwargs: dict, grads: bool) -> bool:
@@ -244,8 +249,8 @@ def _graph_signature(args: tuple, kwargs: dict) -> tuple:
 
 def _capture_graph(layer, upstream, args: tuple, kwargs: dict, key: tuple, grads: bool) -> _LayerGraph | None:
     """Record the call, unless the process holds its budget of recordings already; None then runs the call eagerly."""
-    global _budget_logged
-    if len(_captured) >= _MAX_GRAPHS:
+    global _budget_logged, _recorded
+    if _recorded >= _MAX_GRAPHS:
         if not _budget_logged:
             _budget_logged = True
             logger.warning(
@@ -255,7 +260,8 @@ def _capture_graph(layer, upstream, args: tuple, kwargs: dict, key: tuple, grads
         return None
     graph = _LayerGraph(layer, upstream, args, kwargs, grads=grads)
     graph.capture()
-    _captured[key] = graph
+    layer.__dict__.setdefault(_GRAPHS_ATTR, {})[key] = graph
+    _recorded += 1
     return graph
 
 
@@ -264,8 +270,8 @@ def graphed_decoder_layer(layer, upstream, args: tuple, kwargs: dict):
     grads = torch.is_grad_enabled()
     if not _supports_layer_graph(layer, args, kwargs, grads):
         return upstream(layer, *args, **kwargs)
-    key = (id(layer), grads, _graph_signature(args, kwargs))
-    graph = _captured.get(key)
+    key = (grads, _graph_signature(args, kwargs))
+    graph = layer.__dict__.get(_GRAPHS_ATTR, {}).get(key)
     if graph is None:
         graph = _capture_graph(layer, upstream, args, kwargs, key, grads)
         if graph is None:
@@ -277,5 +283,5 @@ def graphed_decoder_layer(layer, upstream, args: tuple, kwargs: dict):
 
 
 def captured_layer_graph_count() -> int:
-    """How many decoder-layer recordings this process holds; zero means every call ran eagerly."""
-    return len(_captured)
+    """How many decoder-layer recordings this process has made; zero means every call ran eagerly."""
+    return _recorded
