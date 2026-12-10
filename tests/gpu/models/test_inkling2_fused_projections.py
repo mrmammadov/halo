@@ -106,6 +106,19 @@ def check_swiglu_falls_back_on_separate_halves() -> None:
     )
 
 
+def _backward_node_names(output: torch.Tensor) -> set[str]:
+    """Every autograd node type behind ``output``: the linear's own view and matmul nodes sit above the gate's."""
+    names, pending, seen = set(), [output.grad_fn], set()
+    while pending:
+        node = pending.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        names.add(type(node).__name__)
+        pending.extend(parent for parent, _ in node.next_functions)
+    return names
+
+
 def check_output_projection_matches_upstream_math() -> None:
     heads, head_dim, hidden = 4, 32, 256
     projection = modeling.Inkling2LoopGatedOutputProjection(SimpleNamespace(hidden_size=hidden), heads, head_dim)
@@ -126,9 +139,7 @@ def check_output_projection_matches_upstream_math() -> None:
     _assert_no_worse("output projection output", got, stock, want)
     _assert_no_worse("output projection d_attn", attn.grad, stock_attn.grad, want_attn.grad)
     _assert_no_worse("output projection d_states", states.grad, stock_states.grad, want_states.grad)
-    assert any(
-        type(node).__name__ == "_SigmoidGateBackward" for node, _ in got.grad_fn.next_functions if node is not None
-    ), "the output projection did not run the gate kernel"
+    assert "_SigmoidGateBackward" in _backward_node_names(got), "the output projection did not run the gate kernel"
 
 
 def _short_convolution(channels: int, kernel_size: int, *, frozen: bool) -> torch.nn.Module:
