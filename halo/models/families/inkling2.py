@@ -23,6 +23,9 @@ from halo.kernels.gated_residual import (
     warm_message_gate_kernels,
     warm_unweighted_rms_norm_kernels,
 )
+from halo.kernels.inkling2_output_gate import sigmoid_gate, warm_sigmoid_gate_kernels
+from halo.kernels.inkling2_short_conv import short_conv, warm_short_conv_kernels
+from halo.kernels.inkling2_swiglu import softcapped_swiglu, warm_softcapped_swiglu_kernels
 from halo.kernels.l2_clip import l2_clip, scaled_l2_clip, warm_l2_clip_kernels, warm_scaled_l2_clip_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -58,6 +61,14 @@ _RESIDUALS = (
 _L2_CLIP_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _L2_CLIPS = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
 _SCALED_L2_CLIPS = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
+# The dtypes the experts' SwiGLU, the output gate and the short convolution's kernels serve; any other runs upstream's.
+_FUSED_KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_EXPERTS = (inkling2_modeling.Inkling2Experts, inkling2_loop_modeling.Inkling2LoopExperts)
+_GATED_OUTPUT_PROJECTIONS = (
+    inkling2_modeling.Inkling2GatedOutputProjection,
+    inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
+)
+_SHORT_CONVOLUTIONS = (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -408,6 +419,20 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _runs_short_conv_kernel(convolution, hidden_states, cache, conv_mask, kwargs) -> bool:
+    """Whether a call is the training path the kernel computes: CUDA, no cache, no padding mask, no ``seq_idx``, and a
+    frozen weight, as LoRA leaves it."""
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dtype in _FUSED_KERNEL_DTYPES
+        and hidden_states.numel() > 0
+        and cache is None
+        and conv_mask is None
+        and kwargs.get("seq_idx") is None
+        and not convolution.conv1d.weight.requires_grad
+    )
+
+
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
     one document runs the upstream forward."""
@@ -415,6 +440,8 @@ def _short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if not taps and _runs_short_conv_kernel(self, hidden_states, cache, conv_mask, kwargs):
+            return short_conv(hidden_states, self.conv1d.weight.squeeze(1))
         if not taps:
             return upstream(
                 self,
@@ -479,6 +506,68 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _packed_gate_up(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor | None:
+    """The contiguous ``[rows, 2 * intermediate]`` projection ``gate`` and ``up`` are the two halves of, as both the
+    experts' ``chunk`` and the EP layer's split leave them, or ``None``."""
+    base = gate._base
+    if base is None or up._base is not base or base.dim() != 2 or not base.is_contiguous():
+        return None
+    width = gate.shape[-1]
+    if base.shape[-1] != 2 * width or gate.shape != up.shape or gate.shape[0] != base.shape[0]:
+        return None
+    if gate.data_ptr() != base.data_ptr() or up.data_ptr() != base.data_ptr() + width * base.element_size():
+        return None
+    return base
+
+
+def _softcapped_swiglu_forward(upstream):
+    """Upstream's softcapped SwiGLU as one kernel each way over the packed projection its halves came from, so the
+    backward writes one ``gate_up``-shaped gradient with no concatenation; any other call runs upstream's own."""
+
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        gate_up = _packed_gate_up(gate, up) if gate.is_cuda and gate.dtype in _FUSED_KERNEL_DTYPES else None
+        if gate_up is None or not gate_up.numel():
+            return upstream(self, gate, up)
+        return softcapped_swiglu(gate_up, self.gate_softcap.softcap, self.up_softcap.softcap)
+
+    return forward
+
+
+def _gated_output_projection_forward(upstream):
+    """Upstream's sigmoid gate on the attention output as one kernel each way, before the output linear; off CUDA or
+    at another dtype, upstream's own."""
+
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if not attn_output.is_cuda or attn_output.dtype not in _FUSED_KERNEL_DTYPES or not attn_output.numel():
+            return upstream(self, attn_output, hidden_states)
+        return self.linear(sigmoid_gate(attn_output, self.gate_proj(hidden_states)))
+
+    return forward
+
+
+def warm_fused_projections(model: nn.Module) -> None:
+    """Compile the experts' SwiGLU, the output gate's and the short convolution's kernels for every call ``model``'s
+    CUDA modules make. Rank-local, no collective."""
+    swiglus, gates, convolutions = set(), set(), set()
+    for module in model.modules():
+        if isinstance(module, _EXPERTS):
+            swiglus.add((module.down_proj.device, module.down_proj.dtype, module.intermediate_dim))
+        elif isinstance(module, _GATED_OUTPUT_PROJECTIONS):
+            gates.add((module.linear.weight.device, module.linear.weight.dtype))
+        elif isinstance(module, _SHORT_CONVOLUTIONS) and not module.conv1d.weight.requires_grad:
+            weight = module.conv1d.weight
+            convolutions.add((weight.device, weight.dtype, weight.shape[0], module.conv_kernel_size))
+    for device, dtype, intermediate in sorted(swiglus, key=str):
+        if device.type == "cuda" and dtype in _FUSED_KERNEL_DTYPES:
+            warm_softcapped_swiglu_kernels(device, dtype, intermediate)
+    for device, dtype in sorted(gates, key=str):
+        if device.type == "cuda" and dtype in _FUSED_KERNEL_DTYPES:
+            warm_sigmoid_gate_kernels(device, dtype)
+    for device, dtype, channels, kernel_size in sorted(convolutions, key=str):
+        if device.type == "cuda" and dtype in _FUSED_KERNEL_DTYPES:
+            warm_short_conv_kernels(device, dtype, channels, kernel_size)
+
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -499,6 +588,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "l2_clip": cls("L2Clip").forward,
         "scaled_l2_clip": cls("ScaledL2Clip").forward,
         "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
+        "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
+        "gated_output_projection": cls("GatedOutputProjection").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -520,6 +611,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward"
     )
+    verify_upstream_parameters(upstream["softcapped_swiglu"], ("self", "gate", "up"), "_softcapped_swiglu_forward")
+    verify_upstream_parameters(
+        upstream["gated_output_projection"],
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     verify_upstream_parameters(
         cls("BlockAttentionResidual").forward,
         ("self", "block_states", "partial_block_states"),
@@ -538,6 +635,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward(upstream["softcapped_swiglu"]))
+    patch_layer_forward(
+        cls("GatedOutputProjection"), _gated_output_projection_forward(upstream["gated_output_projection"])
+    )
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
@@ -549,6 +650,7 @@ def apply_inkling2_patches() -> None:
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gates)
     register_kernel_warmup(warm_l2_clips)
+    register_kernel_warmup(warm_fused_projections)
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
