@@ -10,7 +10,7 @@ from transformers.models.inkling2_loop import modeling_inkling2_loop as modeling
 
 from halo.env import env_pinned
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.families.inkling2_layer_graphs import captured_layer_graph_count
+from halo.models.families.inkling2_layer_graphs import captured_layer_graph_count, layer_graph_count
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_messages
 from tests.common.numerics import fro_rel_err
@@ -69,9 +69,9 @@ def _model(*, adapters: bool) -> torch.nn.Module:
     return model
 
 
-def _training_run(*, enabled: bool, adapters: bool) -> tuple[list[float], dict[str, torch.Tensor], int]:
+def _training_run(*, enabled: bool, adapters: bool) -> tuple[list[float], dict[str, torch.Tensor], int, list[int]]:
     """Three steps from the same seed and weights: each step's loss, the first step's trainable gradients, and the layer
-    graphs this run recorded. The first step's gradients come from identical weights; later steps' would also carry the
+    graphs this run recorded, in all and per decoder layer. The first step's gradients come from identical weights; later steps' would also carry the
     rounding both runs' earlier updates compounded."""
     with env_pinned("HALO_INKLING2_LAYER_GRAPHS", "1" if enabled else "0"):
         recorded = captured_layer_graph_count()
@@ -93,12 +93,13 @@ def _training_run(*, enabled: bool, adapters: bool) -> tuple[list[float], dict[s
                 }
             optimizer.step()
             losses.append(loss.item())
-        return losses, gradients, captured_layer_graph_count() - recorded
+        per_layer = [layer_graph_count(module) for module in model.modules() if isinstance(module, DECODER_LAYERS)]
+        return losses, gradients, captured_layer_graph_count() - recorded, per_layer
 
 
 def check_the_graphs_match_the_eager_run_under_lora() -> None:
-    eager_losses, eager_gradients, eager_graphs = _training_run(enabled=False, adapters=True)
-    graph_losses, graph_gradients, graphs = _training_run(enabled=True, adapters=True)
+    eager_losses, eager_gradients, eager_graphs, _ = _training_run(enabled=False, adapters=True)
+    graph_losses, graph_gradients, graphs, _ = _training_run(enabled=True, adapters=True)
     assert eager_graphs == 0, f"the run with the feature off captured {eager_graphs} graphs"
     assert graphs > 0, "the run with the feature on captured no graph, so every layer call ran eagerly"
     assert eager_losses[-1] != eager_losses[0], f"premise: the optimizer never moved the weights ({eager_losses})"
@@ -118,10 +119,14 @@ def check_the_graphs_match_the_eager_run_under_lora() -> None:
 
 
 def check_a_trained_base_layer_runs_eagerly() -> None:
-    """A layer training more than adapters is not a run the recordings are verified on, so none is recorded."""
-    _, gradients, graphs = _training_run(enabled=True, adapters=False)
+    """A layer training more than adapters is not a run the recordings are verified on, so none is recorded for the
+    first and last layers, which train base weights; the frozen layers between them train nothing and are recorded."""
+    _, gradients, graphs, per_layer = _training_run(enabled=True, adapters=False)
     assert gradients, "premise: the run trains something"
-    assert graphs == 0, f"{graphs} graphs recorded for layers that train base weights"
+    assert per_layer[0] == 0 and per_layer[-1] == 0, (
+        f"recordings per layer {per_layer}: a base-training layer recorded"
+    )
+    assert graphs > 0, "premise: the frozen layers between them were recorded"
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_layer_graphs", partial_state=False)

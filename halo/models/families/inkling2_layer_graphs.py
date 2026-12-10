@@ -282,6 +282,11 @@ def graphed_decoder_layer(layer, upstream, args: tuple, kwargs: dict):
     return _GraphedLayerCall.apply(graph, *tensors, *graph.parameters)
 
 
+def layer_graph_count(layer) -> int:
+    """How many recordings ``layer`` holds; zero means every call of it ran eagerly."""
+    return len(layer.__dict__.get(_GRAPHS_ATTR, {}))
+
+
 def captured_layer_graph_count() -> int:
     """How many decoder-layer recordings this process has made; zero means every call ran eagerly."""
     return _recorded
