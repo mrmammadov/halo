@@ -1,14 +1,17 @@
 #!/usr/bin/env python
 """Inkling 2's gated output projection on its Triton kernels: the forward, the attention output's gradient and the gate
-logits' against the eager expression autograd differentiates, at bf16 and fp32, on widths both sides of the block, rows
-of 1, 37, 1000 and 4096, strided views and an empty tensor; the wrapper rejects unlike shapes; and after the load-time
-warm-up no call compiles a kernel."""
+logits' against an fp64 copy of the eager expression, no further from it than the eager form's own rounding at the same
+dtype, at bf16 and fp32, on widths both sides of the block, rows of 1, 37, 1000 and 4096, strided views and an empty
+tensor; the wrapper rejects unlike shapes; and after the load-time warm-up no call compiles a kernel."""
+
+import math
 
 import torch
 
 from halo.kernels import inkling2_output_gate as kernels
 from halo.kernels.inkling2_output_gate import sigmoid_gate, warm_sigmoid_gate_kernels
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
 
 DEV = "cuda"
@@ -17,16 +20,22 @@ WIDTHS = (128, 3072, 4096)
 # Rows both sides of the 4096-element block, an odd count, and one large enough to span many tiles.
 LENGTHS = (1, 37, 1000, 4096)
 SHAPES = tuple((2, length, width) for width in WIDTHS for length in LENGTHS)
-# Forward: within one bf16 ulp of the eager expression at the same dtype, and near-exact in fp32. Gradients: as the
-# eager form's own rounding allows.
-FORWARD_TOLERANCES = {torch.bfloat16: (8e-3, 1e-6), torch.float32: (1e-5, 1e-6)}
-GRADIENT_TOLERANCES = {torch.bfloat16: (2e-2, 1e-4), torch.float32: (1e-5, 1e-6)}
+# A kernel output or gradient holds under this or ``STOCK_ERROR_RATIO`` times what the eager expression itself loses
+# at the same dtype against fp64, whichever is larger: an exact-zero stock error must not demand bit equality, and the
+# floors are one bf16 ulp and a few hundred fp32 ulps of a libdevice sigmoid against ATen's.
+FLOORS = {torch.bfloat16: 4e-3, torch.float32: 2e-5}
+STOCK_ERROR_RATIO = 2.0
 _KERNEL_FUNCTIONS = (kernels._sigmoid_gate_fwd_kernel, kernels._sigmoid_gate_bwd_kernel)
 
 
 def _eager(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
     """Upstream's ``(attn.float() * torch.sigmoid(gate.float())).to(attn.dtype)``: the fp32 product, rounded once."""
     return (attn.float() * torch.sigmoid(gate_logits.float())).to(attn.dtype)
+
+
+def _wide(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
+    """The same expression with no fp32 cast: on fp64 inputs it is the truth both dtype paths are measured against."""
+    return attn * torch.sigmoid(gate_logits)
 
 
 def _inputs(shape: tuple[int, ...], dtype: torch.dtype):
@@ -50,22 +59,34 @@ def _vjp(gate, tensors, cotangent):
     return (out.detach(), *(t.grad for t in inputs))
 
 
+def _error(candidate: torch.Tensor, reference: torch.Tensor) -> float:
+    """The candidate's error against the fp64 truth; an all-zero truth admits only an all-zero candidate."""
+    if reference.double().norm().item() == 0.0:
+        return 0.0 if candidate.double().norm().item() == 0.0 else math.inf
+    return fro_rel_err(candidate, reference)
+
+
+def _assert_no_worse(label: str, candidate, stock, reference, dtype: torch.dtype) -> None:
+    """``candidate`` (the kernel) is no further from fp64 than ``STOCK_ERROR_RATIO`` times what ``stock`` (eager at
+    ``dtype``) loses, plus a floor under that, tensor by tensor."""
+    error, bound = _error(candidate, reference), STOCK_ERROR_RATIO * _error(stock, reference) + FLOORS[dtype]
+    assert error <= bound, (
+        f"{label} {dtype}: {error:.2e} against fp64, the eager expression's own rounding earns {bound:.2e}"
+    )
+
+
 def _compare(shape, dtype):
     attn, gate_logits, cotangent = _inputs(shape, dtype)
-    want = _vjp(_eager, (attn, gate_logits), cotangent)
+    want = _vjp(_wide, (attn.double(), gate_logits.double()), cotangent.double())
+    stock = _vjp(_eager, (attn, gate_logits), cotangent)
     got = _vjp(sigmoid_gate, (attn, gate_logits), cotangent)
-    tolerances = [FORWARD_TOLERANCES[dtype], GRADIENT_TOLERANCES[dtype], GRADIENT_TOLERANCES[dtype]]
-    for label, candidate, reference, (rtol, atol) in zip(
-        ("output", "d_attn", "d_gate"), got, want, tolerances, strict=True
-    ):
-        assert candidate.dtype == reference.dtype, (
-            f"{label} {shape} {dtype}: {candidate.dtype} against {reference.dtype}"
-        )
-        torch.testing.assert_close(candidate, reference, rtol=rtol, atol=atol, msg=f"{label} {shape} {dtype}")
+    for label, candidate, base, reference in zip(("output", "d_attn", "d_gate"), got, stock, want, strict=True):
+        assert candidate.dtype == base.dtype, f"{label} {shape} {dtype}: {candidate.dtype} against {base.dtype}"
+        _assert_no_worse(f"{label} {shape}", candidate, base, reference, dtype)
 
 
 def check_matches_the_eager_expression() -> None:
-    for dtype in FORWARD_TOLERANCES:
+    for dtype in FLOORS:
         for shape in SHAPES:
             _compare(shape, dtype)
 
@@ -75,10 +96,11 @@ def check_it_takes_strided_inputs() -> None:
     attn, gate_logits, cotangent = _inputs((2, 37, 128), torch.bfloat16)
     attn, gate_logits = attn[..., ::2], gate_logits[..., ::2]
     assert not attn.is_contiguous() and not gate_logits.is_contiguous(), "premise: the views are strided"
-    want = _vjp(_eager, (attn, gate_logits), cotangent[..., ::2])
+    want = _vjp(_wide, (attn.double(), gate_logits.double()), cotangent[..., ::2].double())
+    stock = _vjp(_eager, (attn, gate_logits), cotangent[..., ::2])
     got = _vjp(sigmoid_gate, (attn, gate_logits), cotangent[..., ::2])
-    for candidate, reference in zip(got, want, strict=True):
-        torch.testing.assert_close(candidate, reference, rtol=8e-3, atol=1e-6)
+    for label, candidate, base, reference in zip(("output", "d_attn", "d_gate"), got, stock, want, strict=True):
+        _assert_no_worse(f"strided {label}", candidate, base, reference, torch.bfloat16)
 
 
 def check_an_empty_input_runs_no_kernel() -> None:
