@@ -17,9 +17,9 @@ logger = logging.getLogger(__name__)
 
 # ``HALO_INKLING2_LAYER_GRAPHS=0`` runs every decoder-layer call eagerly.
 _GRAPHS_FLAG = "HALO_INKLING2_LAYER_GRAPHS"
-# Above this many tokens per row a recording's activation buffers cost more than the launches it saves.
+# Above this many tokens per row the GPU work hides the launches, while each recording keeps its own activation pool.
 _MAX_TOKENS_FLAG = "HALO_INKLING2_LAYER_GRAPH_MAX_TOKENS"
-_DEFAULT_MAX_TOKENS = 4096
+_DEFAULT_MAX_TOKENS = 2048
 # Past this many recordings the captures cost more than the launches they save.
 _MAX_GRAPHS = 512
 # A call's first runs (allocator growth and any lazy initialization included) land outside its recording.
@@ -30,6 +30,7 @@ _SCALARS = (bool, int, float, str)
 _RESTARTS_ATTR = "_inkling2_graph_restarts"
 
 _captured: dict[tuple[int, bool, tuple], _LayerGraph] = {}
+_adapter_only_layers: dict[int, bool] = {}
 _budget_logged = False
 
 
@@ -182,6 +183,17 @@ def _restarts(position_ids: torch.Tensor) -> bool:
     return restarts
 
 
+def _trains_adapters_only(layer) -> bool:
+    """Whether every trainable parameter of ``layer`` is a LoRA adapter's, the frozen-base run the recordings are
+    verified on, read once per layer."""
+    key = id(layer)
+    if key not in _adapter_only_layers:
+        _adapter_only_layers[key] = all(
+            ".lora_" in name for name, parameter in layer.named_parameters() if parameter.requires_grad
+        )
+    return _adapter_only_layers[key]
+
+
 def _supports_layer_graph(layer, args: tuple, kwargs: dict, grads: bool) -> bool:
     """Whether this call is one a recording serves: a training call under the checkpoint, at a shape and on a layout
     the run keeps, with nothing the recording would bake a value of."""
@@ -215,7 +227,7 @@ def _supports_layer_graph(layer, args: tuple, kwargs: dict, grads: bool) -> bool
         and not any(parameter.requires_grad for parameter in layer.parameters())
     ):
         return False
-    return _has_plain_parameters(layer)
+    return _trains_adapters_only(layer) and _has_plain_parameters(layer)
 
 
 def _graph_signature(args: tuple, kwargs: dict) -> tuple:
