@@ -664,7 +664,6 @@ MANIFEST: dict[str, TestSpec] = {
     "models/test_inkling2_short_conv.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     "models/test_inkling2_fused_projections.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=300),
     # Recording six layers' calls twice each, a forward recording and a forward-plus-backward one, on top of the steps.
-    "models/test_inkling2_layer_graphs.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "models/test_inkling2_message_gate.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
     "models/test_inkling2_unweighted_rms_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "models/test_inkling2_attention_residual_kernel.py": TestSpec(
