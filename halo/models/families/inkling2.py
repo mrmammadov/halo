@@ -28,6 +28,7 @@ from halo.kernels.inkling2_short_conv import short_conv, warm_short_conv_kernels
 from halo.kernels.inkling2_swiglu import softcapped_swiglu, warm_softcapped_swiglu_kernels
 from halo.kernels.l2_clip import l2_clip, scaled_l2_clip, warm_l2_clip_kernels, warm_scaled_l2_clip_kernels
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.families.inkling2_layer_graphs import graphed_decoder_layer
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -341,7 +342,8 @@ def _relative_position_bias_forward(upstream):
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer. The
+    call runs through its captured CUDA graph where one serves it."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -360,7 +362,7 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
-            return upstream(self, *args, **kwargs)
+            return graphed_decoder_layer(self, upstream, args, kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
