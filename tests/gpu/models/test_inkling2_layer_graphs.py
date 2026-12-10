@@ -70,8 +70,9 @@ def _model(*, adapters: bool) -> torch.nn.Module:
 
 
 def _training_run(*, enabled: bool, adapters: bool) -> tuple[list[float], dict[str, torch.Tensor], int]:
-    """Three steps from the same seed and weights: each step's loss, the last step's trainable gradients, and the layer
-    graphs this run recorded."""
+    """Three steps from the same seed and weights: each step's loss, the first step's trainable gradients, and the layer
+    graphs this run recorded. The first step's gradients come from identical weights; later steps' would also carry the
+    rounding both runs' earlier updates compounded."""
     with env_pinned("HALO_INKLING2_LAYER_GRAPHS", "1" if enabled else "0"):
         recorded = captured_layer_graph_count()
         model = _model(adapters=adapters)
@@ -79,18 +80,19 @@ def _training_run(*, enabled: bool, adapters: bool) -> tuple[list[float], dict[s
         optimizer = torch.optim.SGD(parameters, lr=LEARNING_RATE)
         generator = torch.Generator(device=DEV).manual_seed(1)
         input_ids = torch.randint(3, 500, (1, SEQUENCE), generator=generator, device=DEV)
-        losses = []
+        losses, gradients = [], {}
         for _ in range(STEPS):
             optimizer.zero_grad(set_to_none=True)
             loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
             loss.backward()
+            if not gradients:
+                gradients = {
+                    name: parameter.grad.detach().clone()
+                    for name, parameter in model.named_parameters()
+                    if parameter.grad is not None
+                }
             optimizer.step()
             losses.append(loss.item())
-        gradients = {
-            name: parameter.grad.detach().clone()
-            for name, parameter in model.named_parameters()
-            if parameter.grad is not None
-        }
         return losses, gradients, captured_layer_graph_count() - recorded
 
 

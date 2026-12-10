@@ -108,12 +108,13 @@ def check_swiglu_falls_back_on_separate_halves() -> None:
 
 def _backward_node_names(output: torch.Tensor) -> set[str]:
     """Every autograd node type behind ``output``: the linear's own view and matmul nodes sit above the gate's."""
-    names, pending, seen = set(), [output.grad_fn], set()
+    # Each visited node stays referenced: a node's Python wrapper is made on access, so a freed one's id() would recur.
+    names, pending, visited = set(), [output.grad_fn], []
     while pending:
         node = pending.pop()
-        if node is None or id(node) in seen:
+        if node is None or any(node is seen for seen in visited):
             continue
-        seen.add(id(node))
+        visited.append(node)
         names.add(type(node).__name__)
         pending.extend(parent for parent, _ in node.next_functions)
     return names
