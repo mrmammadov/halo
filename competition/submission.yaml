@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Inkling-2-Mini LoRA SFT 2.06x faster on one H200: Triton kernels for its looped blocks and per-layer CUDA graphs"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Inkling-2-Mini runs many small, unfused ops per layer, three times over in its looped middle layers, so a step is mostly kernel launches and memory round trips. We replace them with Triton kernels, each tested against a float64 reference: relative attention with Hopper tiles and exp2, the attention residuals, the weightless RMS norm, the message gates' norms and tanh mix, the per-head L2 clip, the experts' softcapped SwiGLU, the output gate and the short convolution. AdamWBF16 takes its multi-tensor launch on sm_90. Layers that train only LoRA adapters replay as CUDA graphs up to 2048 tokens a row, which removes most launch overhead at short sequences. All in halo/kernels/ and halo/models/families/inkling2.py; no config key, trainer or kit file changes."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "4a6c0a60420262c1da8de11b32277a0d1bc1581b"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x16"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 4     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,73 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 2334.3
+  value: 4802.7
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base 4a6c0a60420262c1da8de11b32277a0d1bc1581b, gain 2.0574 (+105.74%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base and
+    head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 53.6/75.5; seq 1k, largest batch that fits (16) 119.2/104.5; seq 2k, batch 1 58.0/101.6;
+    seq 2k, largest batch that fits (8) 119.2/104.5; seq 4k, batch 1 66.7/63.1; seq 4k, largest batch that fits (5) 136.6/118.3;
+    seq 8k, batch 1 84.2/76.9; seq 8k, largest batch that fits (2) 119.2/104.5; seq 16k, batch 1 119.2/104.5; seq 16k, largest
+    batch that fits (1) 119.2/104.5; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch
+    to the end of step 1, base/head: seq 1k, batch 1 62.2/61.6; seq 1k, largest batch that fits (16) 75.0/65.8; seq 2k, batch
+    1 56.8/57.3; seq 2k, largest batch that fits (8) 62.3/56.5; seq 4k, batch 1 83.0/71.3; seq 4k, largest batch that fits
+    (5) 136.4/108.4; seq 8k, batch 1 101.4/91.5; seq 8k, largest batch that fits (2) 117.1/107.3; seq 16k, batch 1 114.7/103.8;
+    seq 16k, largest batch that fits (1) 114.7/103.8; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median
+    seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 66.9/63.0; seq 1k, largest batch that
+    fits (16) 99.3/76.5; seq 2k, batch 1 60.9/59.3; seq 2k, largest batch that fits (8) 85.1/67.8; seq 4k, batch 1 89.2/75.4;
+    seq 4k, largest batch that fits (5) 197.9/123.0; seq 8k, batch 1 113.4/98.6; seq 8k, largest batch that fits (2) 140.5/119.7;
+    seq 16k, batch 1 139.9/117.2; seq 16k, largest batch that fits (1) 139.9/117.2; seq 32k, batch 1 -/-; seq 32k, largest
+    batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median, printed and not judged:
+    seq 1k, batch 1 0.5 (0.5 to 0.5)/0.6; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4
+    to 0.4)/0.4; seq 2k, largest batch that fits (8) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest
+    batch that fits (5) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (2) 0.2
+    (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq
+    32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged:
+    the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer
+    steps matched the first base repeat''s: seq 1k, batch 1 240/240, as the first base repeat; seq 1k, largest batch that
+    fits (16) 240/240, as the first base repeat; seq 2k, batch 1 240/240, as the first base repeat; seq 2k, largest batch
+    that fits (8) 240/240, as the first base repeat; seq 4k, batch 1 240/240, as the first base repeat; seq 4k, largest batch
+    that fits (5) 240/240, as the first base repeat; seq 8k, batch 1 240/240, as the first base repeat; seq 8k, largest batch
+    that fits (2) 240/240, as the first base repeat; seq 16k, batch 1 240/240, as the first base repeat; seq 16k, largest
+    batch that fits (1) 240/240, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 860.7
+    value: 3195.7
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2698.7
+    value: 6155.5
+  - label: seq 2k, batch 1
+    baseline: 2027.7
+    value: 4118.1
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2868.3
+    value: 5833.7
+  - label: seq 4k, batch 1
+    baseline: 2618.0
+    value: 4004.7
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2895.2
+    value: 5619.3
+  - label: seq 8k, batch 1
+    baseline: 2732.8
+    value: 4955.5
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2815.2
+    value: 5280.5
+  - label: seq 16k, batch 1
+    baseline: 2612.3
+    value: 4885.5
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2612.3
+    value: 4885.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +144,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row inkling2-mini-sft-lora-1gpu fixes its dataset (scripts/benchmarks/reference/rows.yaml)."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -156,9 +211,9 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Antigravity", model: "Gemini 4 Neon"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "Measured with the unmodified kit (kit_modified false), 3 repeats a side, all 9 points outside the noise margin, every loss check passing; the largest mean-loss shift is 0.06% (limit 0.5%). The kernels are numerically different from the stock path, not bitwise: each GPU test holds a kernel to a float64 reference next to the stock path's own error. With the layer graphs on and off the real model's gradients match bit for bit."           # free form: anything else the judges should know
+limitations: "Inkling 2 only, measured on Inkling-2-Mini. Measured on H200 only. No memory saving: peak memory is about the base's, and 32k still fits on neither side. The CUDA graphs cover only layers that train LoRA adapters alone, at most 2048 tokens a row; longer rows take the fused kernels without graphs, so gains fall from 3.7x at 1k batch 1 to 1.5x at 4k batch 1."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
