@@ -43,6 +43,27 @@ def _live_tensors(args: tuple, kwargs: dict) -> list[torch.Tensor]:
     return [value for value in (*args, *(kwargs[name] for name in sorted(kwargs))) if isinstance(value, torch.Tensor)]
 
 
+def _is_broadcast(tensor: torch.Tensor) -> bool:
+    return any(stride == 0 and size > 1 for size, stride in zip(tensor.shape, tensor.stride(), strict=True))
+
+
+def _broadcast_source(tensor: torch.Tensor) -> torch.Tensor:
+    """The elements a broadcast view reads: each zero-stride dimension of ``tensor`` cut to one."""
+    return tensor.as_strided(
+        [1 if stride == 0 else size for size, stride in zip(tensor.shape, tensor.stride(), strict=True)],
+        tensor.stride(),
+    )
+
+
+def _static_copy(tensor: torch.Tensor, requires_grad: bool) -> torch.Tensor:
+    """A recording's own copy of a call's tensor. A broadcast view stays one over a copy of the elements it reads:
+    its zero strides carry meaning (the uncached relative distance's stand-in is read as one), which a dense copy
+    would lose."""
+    if not _is_broadcast(tensor):
+        return tensor.detach().clone().requires_grad_(requires_grad)
+    return _broadcast_source(tensor).detach().clone().requires_grad_(requires_grad).expand(tensor.shape)
+
+
 def _static_call(args: tuple, kwargs: dict, tensors: list[torch.Tensor]) -> tuple[tuple, dict]:
     """``args`` and ``kwargs`` with each tensor leaf replaced by its recording's copy, in :func:`_live_tensors` order."""
     copies = iter(tensors)
@@ -87,9 +108,7 @@ class _LayerGraph:
         self.upstream = upstream
         self.grads = grads
         live = _live_tensors(args, kwargs)
-        self.static_inputs = [tensor.detach().clone() for tensor in live]
-        for static, tensor in zip(self.static_inputs, live, strict=True):
-            static.requires_grad_(grads and tensor.requires_grad)
+        self.static_inputs = [_static_copy(tensor, grads and tensor.requires_grad) for tensor in live]
         self.static_args, self.static_kwargs = _static_call(args, kwargs, self.static_inputs)
         self.parameters = [parameter for parameter in layer.parameters() if parameter.requires_grad] if grads else []
         self.gradient_inputs = [tensor for tensor in self.static_inputs if tensor.requires_grad]
@@ -136,7 +155,10 @@ class _LayerGraph:
         """Load ``tensors`` into the recording and replay its forward."""
         with torch.no_grad():
             for static, tensor in zip(self.static_inputs, tensors, strict=True):
-                static.copy_(tensor)
+                if _is_broadcast(static):
+                    _broadcast_source(static).copy_(_broadcast_source(tensor))
+                else:
+                    static.copy_(tensor)
         self.forward_graph.replay()
         return _clone_output(self.static_output)
 

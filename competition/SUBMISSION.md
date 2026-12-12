@@ -73,9 +73,10 @@ Every difference below is a rounding difference with the same formula; only the 
   bit for bit against one tensor per launch.
 - **CUDA graphs, bit-identical on the real model:** in full training runs of Inkling-2-Mini with graphs on and off,
   every LoRA gradient's sha256 matched over steps 1–3, and every loss and gradient norm matched bit for bit over all
-  25 steps, at 1k and 2k. On Halo's tiny test models the two differ, by up to 13% in some LoRA gradients after one
-  step and 3e-5 in the step-1 loss, and we did not find why; so the tiny-model graph test is not shipped, and the
-  judged rerun point (1k x16) runs no graphs. They cost memory: with graphs on, peak allocated rises from 52.7 to 75.5 GiB at 1k x1 and from 56.2 to
+  25 steps, at 1k and 2k. A recording keeps a broadcast input (the uncached relative
+  distance's zero-stride stand-in) a broadcast, so attention off `inkling2_relative_flex` rebuilds the real distances
+  in a replay too; `tests/gpu/models/test_inkling2_layer_graphs.py` holds the tiny models' graphed and eager steps
+  together. The judged rerun point (1k x16) runs no graphs. They cost memory: with graphs on, peak allocated rises from 52.7 to 75.5 GiB at 1k x1 and from 56.2 to
   101.6 GiB at 2k x1. `HALO_INKLING2_LAYER_GRAPHS=0` turns them off, and `HALO_INKLING2_LAYER_GRAPH_MAX_TOKENS`
   (default 2048) sets the cap.
 - **End to end:** step-1 loss within 0.35% of the base (limit 1%), mean loss within 0.06% (limit 0.5%) and step-1
