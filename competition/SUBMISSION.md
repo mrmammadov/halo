@@ -17,16 +17,17 @@ update this file in the same commit as the manifest, and state no number here th
 
 Inkling-2-Mini runs many small, unfused operations per layer, three times over in its looped middle layers, so a
 LoRA step spends most of its time on kernel launches and memory round trips. We replace those chains with Triton
-kernels, each held to a float64 reference: relative attention with Hopper tiles and exp2, the attention residuals,
-the weightless RMS norm, the message gates' norms and tanh mix, the per-head L2 clip, the experts' softcapped
-SwiGLU, the output gate and the short convolution; AdamWBF16 also takes its multi-tensor launch on sm_90. Layers
-that train only LoRA adapters replay as CUDA graphs up to 2048 tokens a row, which removes most of the launch
-overhead at short sequences. The changes live in `halo/kernels/` and `halo/models/families/inkling2.py`; no config
-key, trainer or kit file changes.
+kernels, each held to a float64 reference: relative attention with Hopper tiles, the attention residuals, the
+weightless RMS norm, the message gates' norms and tanh mix, the per-head L2 clip, the experts' softcapped SwiGLU, the
+output gate and the short convolution. AdamWBF16 also takes its multi-tensor launch on sm_90. Decoder layers that
+train only LoRA adapters replay as CUDA graphs when a micro-batch holds at most 2,048 tokens, which removes most of
+the launch overhead at short sequences. The code is in `halo/kernels/`, `halo/models/families/inkling2.py`,
+`halo/models/families/inkling2_layer_graphs.py`, `halo/models/attention/inkling2_relative_flex.py` and
+`halo/optimizers/adamw_bf16.py`, with no config key, trainer or kit file changed.
 
 ## Result
 
-Geometric mean over the row's points: 2,334.3 → 4,802.7 tokens/s/GPU, **2.057x**. One H200, Inkling-2-Mini LoRA
+Geometric mean over the row's points: **2.057x**, from 2,334.3 to 4,802.7 tokens/s/GPU. One H200, Inkling-2-Mini LoRA
 SFT, row `inkling2-mini-sft-lora-1gpu`, seed 42, 25 steps a launch, 3 repeats a side, base `4a6c0a60`, measured
 with the unmodified kit. Every point is outside the noise margin and passes every loss check.
 
@@ -58,34 +59,33 @@ Nothing beyond Halo itself.
 
 ## Differences from the base
 
-Nothing is bit-identical to the base except where stated; every difference below is a rounding difference, not a
-change of formula.
+Every difference below is a rounding difference with the same formula; only the CUDA graphs are bit-identical.
 
-- **Triton kernels, not bit-identical:** weightless RMS norm, attention residuals, message-gate norms and tanh mix,
-  per-head q/k L2 clip, experts' softcapped SwiGLU, sigmoid output gate, frozen short convolution. Each GPU test holds
-  the kernel's error against float64 to at most 1.5x (2x for the SwiGLU, output gate and fused-module checks) the stock
-  path's own error at the same dtype, or a floor (2e-3 bf16; 4e-3 for the SwiGLU and output gate), whichever is larger.
-  The short convolution has fixed bands (bf16: 8e-3 forward, 2e-2 gradient).
-- **Relative attention on our kernel instead of FlexAttention:** another summation order, exp2 in the backward, no
-  bias work at or past the 1,024-distance extent, where the model adds no bias. Its test holds every output and
-  gradient to at most 1.5x FlexAttention's own bf16 error against an fp32 FlexAttention run, or 2e-2.
-- **AdamWBF16 multi-tensor launch on sm_90:** the same launch Halo already uses on B200/B300, which Halo's docs check
+- **Triton kernels:** weightless RMS norm, attention residuals, message-gate norms and tanh mix, per-head q/k L2
+  clip, experts' softcapped SwiGLU, sigmoid output gate and frozen short convolution. Each GPU test holds a kernel's
+  error against float64 to the larger of a floor and a multiple of the stock path's own error at the same dtype:
+  1.5x with a 2e-3 bf16 floor, and 2x with a 4e-3 floor for the SwiGLU and the output gate. The short convolution
+  has fixed bands, 8e-3 forward and 2e-2 gradient in bf16.
+- **Relative attention on our kernel in place of FlexAttention:** another summation order, exp2 in the backward, and
+  no bias work at or past the 1,024-distance extent, where the model adds no bias. Its test holds every output and
+  gradient to the larger of 2e-2 and 1.5x FlexAttention's own bf16 error against an fp32 FlexAttention run.
+- **AdamWBF16 multi-tensor launch on sm_90:** the launch Halo already uses on B200 and B300, which Halo's docs check
   bit for bit against one tensor per launch.
-- **Per-layer CUDA graphs: bit-identical.** Every LoRA gradient's sha256 matched with graphs on and off, steps 1–3,
-  at 1k and 2k. They cost memory: peak allocated at 1k x1 53.6 → 75.5 GiB, at 2k x1 58.0 → 101.6 GiB. At every
-  largest-batch point peak memory falls (e.g. 4k x5 136.6 → 118.3 GiB). `HALO_INKLING2_LAYER_GRAPHS=0` turns them off;
-  `HALO_INKLING2_LAYER_GRAPH_MAX_TOKENS` (default 2048) sets the cap.
-- **End to end:** step-1 loss within +0.35% of the base (limit ±1%), mean loss within 0.06% (limit 0.5%), step-1
-  gradient norm within 9% (1k x1: 0.512 → 0.557; elsewhere within 5%). All in `competition/results/result.json`.
-- **Not changed:** no config key (only the two environment switches above), trainer, data path, benchmark-kit or
-  row file. A bitwise tool such as `verify-ep`'s GPU tier flags every fused kernel above by design.
+- **CUDA graphs, bit-identical:** every LoRA gradient's sha256 matched with graphs on and off over steps 1–3 at 1k
+  and 2k. They cost memory: with graphs on, peak allocated rises from 52.7 to 75.5 GiB at 1k x1 and from 56.2 to
+  101.6 GiB at 2k x1. `HALO_INKLING2_LAYER_GRAPHS=0` turns them off, and `HALO_INKLING2_LAYER_GRAPH_MAX_TOKENS`
+  (default 2048) sets the cap.
+- **End to end:** step-1 loss within 0.35% of the base (limit 1%), mean loss within 0.06% (limit 0.5%) and step-1
+  gradient norm within 9% (0.512 against 0.557 at 1k x1, within 5% elsewhere), all in
+  `competition/results/result.json`.
+- **Unchanged:** config keys (the two environment switches above are the only new knobs), trainer, data path,
+  benchmark kit and row files. A bitwise tool such as `verify-ep`'s GPU tier flags each fused kernel above.
 
 ## Limits
 
-Inkling 2 only, measured on Inkling-2-Mini and on H200 only. The graphs add memory at batch 1 up to 2k (up to +44 GiB);
-the largest-batch points use less than the base (up to 18 GiB less), yet 32k still fits on neither side. The CUDA graphs cover only layers that train LoRA adapters alone, at most 2048 tokens
-a row, so the gain falls from 3.7x at 1k batch 1 to 1.5x at 4k batch 1. The kernels are numerically different from
-the stock path, not bitwise (see the section above).
+Inkling 2 only, measured on Inkling-2-Mini on H200. The graphs run only when a micro-batch holds at most 2,048 tokens
+(1k x1 and 2k x1), so the gain falls from 3.7x at 1k x1 to 1.5x at 4k x1. They add up to 45 GiB at those two points,
+while every largest-batch point peaks lower than the base, by up to 18 GiB. 32k fits on neither side.
 
 ## Acknowledgment
 
