@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 4     # how long the command takes on that hardware
+  minutes: 5     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -149,7 +149,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: "The reference row inkling2-mini-sft-lora-1gpu fixes its dataset (scripts/benchmarks/reference/rows.yaml)."
+  dataset_reason: "A training row: it trains on the data of the recipe it derives from, which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -210,7 +210,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/results/result.json"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Antigravity", model: "Gemini 4 Neon"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: "Measured with the unmodified kit (kit_modified false), 3 repeats a side, all 9 points outside the noise margin, every loss check passing; the largest mean-loss shift is 0.06% (limit 0.5%). The kernels are numerically different from the stock path, not bitwise: each GPU test holds a kernel to a float64 reference next to the stock path's own error. With the layer graphs on and off the real model's gradients match bit for bit."           # free form: anything else the judges should know
 limitations: "Inkling 2 only, measured on Inkling-2-Mini. Measured on H200 only. No memory saving: peak memory is about the base's, and 32k still fits on neither side. The CUDA graphs cover only layers that train LoRA adapters alone, at most 2048 tokens a row; longer rows take the fused kernels without graphs, so gains fall from 3.7x at 1k batch 1 to 1.5x at 4k batch 1."     # free form: where it does not help, what it costs, what you did not test

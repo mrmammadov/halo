@@ -49,7 +49,7 @@ with the unmodified kit. Every point is outside the noise margin and passes ever
 python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 1024x16
 ```
 
-One GPU; measured on H200, on the public `hopper-1.3.0` image; about 4 minutes. The full sweep is
+One GPU; measured on H200, on the public `hopper-1.3.0` image; about 5 minutes from an empty cache, model download and data build included. The full sweep is
 `compare.py run inkling2-mini-sft-lora-1gpu --base 4a6c0a60420262c1da8de11b32277a0d1bc1581b` at 3 repeats.
 
 ## What it builds on
