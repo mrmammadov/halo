@@ -27,21 +27,21 @@ the launch overhead at short sequences. The code is in `halo/kernels/`, `halo/mo
 
 ## Result
 
-Geometric mean over the row's points: **2.057x**, from 2,334.3 to 4,802.7 tokens/s/GPU. One H200, Inkling-2-Mini LoRA
+Geometric mean over the row's points: **1.987x**, from 2,471.7 to 4,910.1 tokens/s/GPU. One H200, Inkling-2-Mini LoRA
 SFT, row `inkling2-mini-sft-lora-1gpu`, seed 42, 25 steps a launch, 3 repeats a side, base `4a6c0a60`, measured
 with the unmodified kit. Every point is outside the noise margin and passes every loss check.
 
 | Point | Base tok/s | Head tok/s | Speedup | Mean loss shift |
 |---|---|---|---|---|
-| seq 1k, batch 1 | 860.7 | 3,195.7 | 3.71x | 0.02% |
-| seq 1k, batch 16 | 2,698.7 | 6,155.5 | 2.28x | 0.01% |
-| seq 2k, batch 1 | 2,027.7 | 4,118.1 | 2.03x | 0.04% |
-| seq 2k, batch 8 | 2,868.3 | 5,833.7 | 2.03x | 0.02% |
-| seq 4k, batch 1 | 2,618.0 | 4,004.7 | 1.53x | 0.05% |
-| seq 4k, batch 5 | 2,895.2 | 5,619.3 | 1.94x | 0.02% |
-| seq 8k, batch 1 | 2,732.8 | 4,955.5 | 1.81x | 0.06% |
-| seq 8k, batch 2 | 2,815.2 | 5,280.5 | 1.88x | 0.02% |
-| seq 16k, batch 1 (also its largest batch) | 2,612.3 | 4,885.5 | 1.87x | 0.00% |
+| seq 1k, batch 1 | 1,252.3 | 3,279.7 | 2.62x | 0.02% |
+| seq 1k, batch 16 | 2,712.0 | 6,226.5 | 2.30x | 0.01% |
+| seq 2k, batch 1 | 2,192.1 | 4,167.7 | 1.90x | 0.04% |
+| seq 2k, batch 8 | 2,879.5 | 5,881.0 | 2.04x | 0.02% |
+| seq 4k, batch 1 | 2,699.2 | 4,392.0 | 1.63x | 0.05% |
+| seq 4k, batch 5 | 2,911.7 | 5,682.4 | 1.95x | 0.02% |
+| seq 8k, batch 1 | 2,755.3 | 5,051.5 | 1.83x | 0.06% |
+| seq 8k, batch 2 | 2,828.0 | 5,338.9 | 1.89x | 0.02% |
+| seq 16k, batch 1 (also its largest batch) | 2,622.7 | 4,923.7 | 1.88x | 0.00% |
 | seq 32k | does not fit | does not fit | – | – |
 
 ## How to reproduce
@@ -76,8 +76,8 @@ Every difference below is a rounding difference with the same formula; only the 
   25 steps, at 1k and 2k. A recording keeps a broadcast input (the uncached relative
   distance's zero-stride stand-in) a broadcast, so attention off `inkling2_relative_flex` rebuilds the real distances
   in a replay too; `tests/gpu/models/test_inkling2_layer_graphs.py` holds the tiny models' graphed and eager steps
-  together. The judged rerun point (1k x16) runs no graphs. They cost memory: with graphs on, peak allocated rises from 52.7 to 75.5 GiB at 1k x1 and from 56.2 to
-  101.6 GiB at 2k x1. `HALO_INKLING2_LAYER_GRAPHS=0` turns them off, and `HALO_INKLING2_LAYER_GRAPH_MAX_TOKENS`
+  together. The judged rerun point (1k x16) runs no graphs. They cost memory: with graphs on, peak allocated rises from 53.6 to 74.7 GiB at 1k x1 and from 58.0 to
+  98.6 GiB at 2k x1. `HALO_INKLING2_LAYER_GRAPHS=0` turns them off, and `HALO_INKLING2_LAYER_GRAPH_MAX_TOKENS`
   (default 2048) sets the cap.
 - **End to end:** step-1 loss within 0.35% of the base (limit 1%), mean loss within 0.06% (limit 0.5%) and step-1
   gradient norm within 9% (0.512 against 0.557 at 1k x1, within 5% elsewhere), all in
