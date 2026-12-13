@@ -9,7 +9,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: thinkingmachines/Inkling-2-Mini
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
-- Best-use tracks: <!-- to fill -->
+- Best-use tracks: modal (every GPU job ran on Modal; see the writeup's Platforms used)
 - Team lead: @mrmammadov
 - Branch of the public fork that holds the final code: `submit/opt-inkling` on https://github.com/mrmammadov/halo
 
@@ -88,7 +88,7 @@ Every difference below is a rounding difference with the same formula; only the 
 ## Limits
 
 Inkling 2 only, measured on Inkling-2-Mini on H200. The graphs run only when a micro-batch holds at most 2,048 tokens
-(1k x1 and 2k x1), so the gain falls from 3.7x at 1k x1 to 1.5x at 4k x1. They add up to 45 GiB at those two points,
+(1k x1 and 2k x1), so the gain falls from 2.6x at 1k x1 to 1.6x at 4k x1. They add up to 41 GiB at those two points,
 while every largest-batch point peaks lower than the base, by up to 18 GiB. 32k fits on neither side.
 
 ## Acknowledgment
