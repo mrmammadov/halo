@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: <!-- to fill -->
 - Team lead: @mrmammadov
-- Branch of the public fork that holds the final code: <!-- to fill -->
+- Branch of the public fork that holds the final code: `submit/opt-inkling` on https://github.com/mrmammadov/halo
 
 ## What changed and why
 
